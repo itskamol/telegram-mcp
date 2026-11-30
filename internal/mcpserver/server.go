@@ -146,7 +146,12 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"and only gap=true means messages this consumer would have read expired before it acknowledged them; lost "+
 				"says how many (their ids are not kept). gap and lost repeat until you ack that answer's cursor. "+
 				"An edited message comes again with the same id and "+
-				"edited=true. out=true marks this account's own messages, except in Saved Messages, where Telegram marks none: "+
+				"edited=true and, when the earlier version was buffered, previous_text (its first 500 characters; no diff), "+
+				"so do not answer an edit as a new message. Each message says who it is for: mentions_me (it mentions this account), reply_to_me "+
+				"(it replies to this account's message), addressed_to (mentioned users plus the replied-to author; in a "+
+				"private chat every incoming message lists this account) and reply (the replied-to message's from_id, "+
+				"from_name, media and first 200 characters of text, or only its id when it is not in the buffer). "+
+				"out=true marks this account's own messages, except in Saved Messages, where Telegram marks none: "+
 				"an agent that writes there reads its own replies as new. Messages this server sent with send_message to "+
 				"other private chats may be missing. set_feed_filter chooses which chats and directions a consumer reads; "+
 				"each answer shows its filter. With watch_all on, a new consumer must choose its chats there before its "+

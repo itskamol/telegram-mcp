@@ -358,13 +358,14 @@ func TestEditToSameTextSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	inv := &teletest.Invoker{Err: tgerr.New(400, "MESSAGE_NOT_MODIFIED")}
-	s := &Server{svc: &tele.Service{API: tg.NewClient(inv), SelfID: 1}, audit: log}
+	fake := teletest.New(&tg.User{ID: 1, Self: true})
+	fake.Fail(tg.MessagesEditMessageRequestTypeID, tgerr.New(400, "MESSAGE_NOT_MODIFIED"))
+	s := &Server{svc: &tele.Service{API: tg.NewClient(fake), SelfID: 1}, audit: log}
 	in := editMessageIn{Chat: "me", MessageID: 5, Text: "same"}
 	if _, out, err := s.editMessage(context.Background(), nil, in); err != nil || !out.OK || !out.Unchanged {
 		t.Fatalf("same text: %+v %v", out, err)
 	}
-	inv.Err = tgerr.New(400, "MESSAGE_AUTHOR_REQUIRED")
+	fake.Fail(tg.MessagesEditMessageRequestTypeID, tgerr.New(400, "MESSAGE_AUTHOR_REQUIRED"))
 	if _, out, err := s.editMessage(context.Background(), nil, in); err == nil {
 		t.Fatalf("other errors must still fail: %+v", out)
 	}
