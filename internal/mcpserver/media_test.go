@@ -37,10 +37,15 @@ type fakeTelegram struct {
 	expired []byte
 	gate    chan struct{} // if set, getFile waits until it is closed
 	fail    error         // if set, the next getFile fails with it, once
+	upGate  chan struct{} // if set, upload parts wait until it is closed
+	upFree  int           // this many parts pass before upGate applies
+	sendErr error         // if set, the next messages.sendMedia fails with it, once
 
-	mu      sync.Mutex
-	fetches int
-	getFile int
+	mu        sync.Mutex
+	fetches   int
+	getFile   int
+	partBytes int64 // upload bytes received
+	sends     int   // messages.sendMedia that succeeded
 }
 
 func (f *fakeTelegram) Invoke(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
@@ -76,6 +81,42 @@ func (f *fakeTelegram) Invoke(ctx context.Context, in bin.Encoder, out bin.Decod
 		start := min(req.Offset, int64(len(f.data)))
 		end := min(start+int64(req.Limit), int64(len(f.data)))
 		reply = &tg.UploadFile{Type: &tg.StorageFilePartial{}, Bytes: f.data[start:end]}
+	case *tg.UploadSaveFilePartRequest, *tg.UploadSaveBigFilePartRequest:
+		f.mu.Lock()
+		free := f.upFree > 0
+		if free {
+			f.upFree--
+		}
+		f.mu.Unlock()
+		if f.upGate != nil && !free {
+			select {
+			case <-f.upGate:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		n := 0
+		switch r := req.(type) {
+		case *tg.UploadSaveFilePartRequest:
+			n = len(r.Bytes)
+		case *tg.UploadSaveBigFilePartRequest:
+			n = len(r.Bytes)
+		}
+		f.mu.Lock()
+		f.partBytes += int64(n)
+		f.mu.Unlock()
+		reply = &tg.BoolTrue{}
+	case *tg.MessagesSendMediaRequest:
+		f.mu.Lock()
+		if err := f.sendErr; err != nil {
+			f.sendErr = nil
+			f.mu.Unlock()
+			return err
+		}
+		f.sends++
+		id := 100 + f.sends
+		f.mu.Unlock()
+		reply = &tg.Updates{Updates: []tg.UpdateClass{&tg.UpdateMessageID{ID: id, RandomID: req.RandomID}}}
 	default:
 		return fmt.Errorf("fakeTelegram: unexpected %T", in)
 	}
@@ -134,7 +175,7 @@ func mediaServer(t *testing.T, home, far *fakeTelegram) (*Server, string) {
 	dl := NewDownloads(context.Background())
 	t.Cleanup(dl.Shutdown)
 	s := &Server{svc: svc, audit: log, downloads: dl,
-		policy: Policy{AllowedRoots: []string{dir}, MaxDownload: 10 << 20}}
+		policy: Policy{AllowedRoots: []string{dir}, MaxDownload: 10 << 20, MaxUpload: 10 << 20}}
 	auditPaths.Store(s, logPath)
 	return s, dir
 }
@@ -432,4 +473,258 @@ func evalDir(t *testing.T, dir string) string {
 		t.Fatal(err)
 	}
 	return real
+}
+
+// A "downloading" answer tells the agent what to do next, in the answer
+// itself: call again, or run the CLI that waits, and not poll the file,
+// which appears only when complete.
+func TestDownloadingAnswerSaysWhatNext(t *testing.T) {
+	s, _, _, far := background(t)
+	_, out, err := s.downloadMedia(context.Background(), nil, downloadIn{Chat: "me", MessageID: 5})
+	if err != nil || out.Status != "downloading" {
+		t.Fatalf("first call: %+v %v", out, err)
+	}
+	for _, want := range []string{"download_media", "telegram-mcp download --chat me --message 5", "not poll"} {
+		if !strings.Contains(out.Next, want) {
+			t.Errorf("next = %q, lacks %q", out.Next, want)
+		}
+	}
+	if out.EtaSeconds != 0 {
+		t.Errorf("eta_seconds = %d with nothing downloaded yet, want 0 (unknown)", out.EtaSeconds)
+	}
+	close(far.gate)
+}
+
+func TestETA(t *testing.T) {
+	cases := []struct {
+		downloaded, size int64
+		elapsed          time.Duration
+		want             int64
+	}{
+		{50, 100, 10 * time.Second, 10},
+		{25, 100, 10 * time.Second, 30},
+		{0, 100, 10 * time.Second, 0},        // no speed yet
+		{50, 100, 0, 0},                      // no time yet
+		{100, 100, 10 * time.Second, 0},      // done
+		{1, 100, 100 * time.Millisecond, 10}, // rounds up, never 0 while running
+	}
+	for _, c := range cases {
+		if got := etaSeconds(c.downloaded, c.size, c.elapsed); got != c.want {
+			t.Errorf("etaSeconds(%d, %d, %s) = %d, want %d", c.downloaded, c.size, c.elapsed, got, c.want)
+		}
+	}
+}
+
+// The tool description points shell-capable agents at the CLI.
+func TestDownloadDescriptionMentionsCLI(t *testing.T) {
+	cs := connect(t, Policy{AllowedRoots: []string{t.TempDir()}, MaxDownload: 1 << 20})
+	res, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "send_file" && !strings.Contains(tool.Description, "telegram-mcp send") {
+			t.Errorf("send_file description lacks the CLI: %s", tool.Description)
+		}
+	}
+	for _, tool := range res.Tools {
+		if tool.Name == "download_media" {
+			for _, want := range []string{"telegram-mcp download", "do not poll"} {
+				if !strings.Contains(strings.ToLower(tool.Description), want) {
+					t.Errorf("description lacks %q: %s", want, tool.Description)
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("no download_media tool")
+}
+
+func (f *fakeTelegram) uploads() (bytes int64, sends int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.partBytes, f.sends
+}
+
+// uploadServer is a server whose uploads go over the home connection (the
+// test pools have no home pool), with a 3 MB file "up.bin" in its root.
+func uploadServer(t *testing.T) (*Server, *fakeTelegram, string) {
+	t.Helper()
+	home := &fakeTelegram{media: []tg.MessageMediaClass{&tg.MessageMediaEmpty{}}}
+	s, dir := mediaServer(t, home, &fakeTelegram{})
+	s.downloads.wait = 50 * time.Millisecond
+	if err := os.WriteFile(filepath.Join(dir, "up.bin"), fileBytes(3<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return s, home, dir
+}
+
+func sendUp(t *testing.T, s *Server, key string) (sentOut, error) {
+	t.Helper()
+	_, out, err := s.sendFile(context.Background(), nil, sendFileIn{Chat: "me", Path: "up.bin", AsDocument: true, IdempotencyKey: key})
+	return out, err
+}
+
+// pollSent calls send_file until it answers "sent".
+func pollSent(t *testing.T, s *Server, key string) sentOut {
+	t.Helper()
+	for range 200 {
+		out, err := sendUp(t, s, key)
+		if err != nil {
+			t.Fatalf("send_file: %v", err)
+		}
+		if out.Status == "sent" {
+			return out
+		}
+		time.Sleep(10 * time.Millisecond) // polling the tool, as a client would
+	}
+	t.Fatal("send_file never answered sent")
+	return sentOut{}
+}
+
+// An upload that outlasts the wait answers "uploading" and goes on in the
+// server; the same call again, even without an idempotency_key, is the
+// same job and sends nothing twice; once done, it answers "sent". One
+// audit line, at the end.
+func TestSendFileInBackground(t *testing.T) {
+	s, home, dir := uploadServer(t)
+	home.upGate, home.upFree = make(chan struct{}), 2
+
+	first, err := sendUp(t, s, "")
+	if err != nil || first.Status != "uploading" || first.Size != 3<<20 {
+		t.Fatalf("first call = %+v, %v; want uploading with the size", first, err)
+	}
+	if first.Uploaded != 2*512<<10 {
+		t.Errorf("uploaded = %d, want the 2 parts that got through (%d)", first.Uploaded, 2*512<<10)
+	}
+	real, err := filepath.EvalSymlinks(filepath.Join(dir, "up.bin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The real path, not the relative one: the CLI would read that from its
+	// own directory.
+	for _, want := range []string{"send_file", "same", "`telegram-mcp send --chat me --file " + shellQuote(real) + " --as-document`"} {
+		if !strings.Contains(first.Next, want) {
+			t.Errorf("next = %q, lacks %q", first.Next, want)
+		}
+	}
+	if again, err := sendUp(t, s, ""); err != nil || again.Status != "uploading" {
+		t.Fatalf("second call = %+v, %v; want still uploading", again, err)
+	}
+	close(home.upGate)
+	done := pollSent(t, s, "")
+	if done.MessageID != 101 {
+		t.Errorf("message id = %d, want 101", done.MessageID)
+	}
+	if _, sends := home.uploads(); sends != 1 {
+		t.Errorf("%d messages sent, want 1", sends)
+	}
+	if n := len(auditLines(t, s, "send_file")); n != 1 {
+		t.Errorf("%d audit lines, want 1", n)
+	}
+}
+
+// After a send, the same call within the result TTL returns that message;
+// after the TTL it sends again. A different idempotency_key is a new send.
+func TestSendFileRepeatAndKeys(t *testing.T) {
+	s, home, _ := uploadServer(t)
+	now := time.Unix(1000, 0)
+	s.downloads.now = func() time.Time { return now }
+
+	a := pollSent(t, s, "")
+	if b := pollSent(t, s, ""); b.MessageID != a.MessageID {
+		t.Errorf("repeat within the TTL sent %d, want the first message %d", b.MessageID, a.MessageID)
+	}
+	if _, sends := home.uploads(); sends != 1 {
+		t.Fatalf("%d sends after a repeat, want 1", sends)
+	}
+	now = now.Add(s.downloads.ttl + time.Second)
+	pollSent(t, s, "")
+	pollSent(t, s, "key-a")
+	pollSent(t, s, "key-b")
+	if _, sends := home.uploads(); sends != 4 {
+		t.Errorf("%d sends, want 4 (first, after the TTL, key-a, key-b)", sends)
+	}
+}
+
+// A failed send is reported once; the next call sends again.
+func TestSendFileRetryAfterFailure(t *testing.T) {
+	s, home, _ := uploadServer(t)
+	home.sendErr = tgerr.New(400, "CHAT_WRITE_FORBIDDEN")
+	if out, err := sendUp(t, s, ""); err == nil {
+		t.Fatalf("first call = %+v, want the error", out)
+	}
+	if out := pollSent(t, s, ""); out.MessageID != 101 {
+		t.Errorf("retry = %+v, want message 101", out)
+	}
+}
+
+// The job sends the file the first call checked and opened: replacing the
+// file at that path afterwards changes nothing. A path that is gone is
+// refused at once, while the job goes on.
+func TestSendFileHoldsTheOpenedFile(t *testing.T) {
+	s, home, dir := uploadServer(t)
+	home.upGate = make(chan struct{})
+	if out, err := sendUp(t, s, "k"); err != nil || out.Status != "uploading" {
+		t.Fatalf("first call = %+v, %v", out, err)
+	}
+	other := filepath.Join(dir, "other.bin")
+	if err := os.WriteFile(other, fileBytes(1<<20), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(other, filepath.Join(dir, "up.bin")); err != nil { // a new file at the path
+		t.Fatal(err)
+	}
+	close(home.upGate)
+	pollSent(t, s, "k")
+	if got, _ := home.uploads(); got != 3<<20 {
+		t.Errorf("uploaded %d bytes, want the 3 MB file the first call opened", got)
+	}
+
+	os.Remove(filepath.Join(dir, "up.bin"))
+	if _, err := sendUp(t, s, "k"); err == nil {
+		t.Error("a call for a path that is gone was not refused")
+	}
+}
+
+// Stopping the server cancels an upload: nothing is sent, one audit line
+// says why.
+func TestSendFileShutdownCancels(t *testing.T) {
+	s, home, _ := uploadServer(t)
+	home.upGate = make(chan struct{})
+	if out, err := sendUp(t, s, ""); err != nil || out.Status != "uploading" {
+		t.Fatalf("first call = %+v, %v", out, err)
+	}
+	s.downloads.Shutdown()
+	if _, sends := home.uploads(); sends != 0 {
+		t.Errorf("%d messages sent after shutdown, want 0", sends)
+	}
+	lines := auditLines(t, s, "send_file")
+	if len(lines) != 1 || !strings.Contains(lines[0], "server stopped") {
+		t.Errorf("audit = %v, want one line saying the server stopped", lines)
+	}
+}
+
+// The command in "next" carries every argument that makes the upload's
+// key, so it joins the same upload; values are quoted for a POSIX shell.
+func TestSendCommand(t *testing.T) {
+	for _, c := range []struct {
+		in   sendFileIn
+		path string
+		want string
+	}{
+		{sendFileIn{Chat: "me"}, "/r/a.bin", "telegram-mcp send --chat me --file /r/a.bin"},
+		{sendFileIn{Chat: "-1004325193310", Caption: "it's done", ParseMode: "markdown", AsDocument: true,
+			ReplyTo: 7, TopicID: 9, IdempotencyKey: "k 1"}, "/r/my file.pdf",
+			"telegram-mcp send --chat -1004325193310 --file '/r/my file.pdf' --caption 'it'\\''s done' " +
+				"--parse-mode markdown --as-document --reply-to 7 --topic-id 9 --idempotency-key 'k 1'"},
+		{sendFileIn{Chat: "@a$b", Caption: ""}, "/r/x", "telegram-mcp send --chat '@a$b' --file /r/x"},
+	} {
+		if got := sendCommand(c.in, c.path); got != c.want {
+			t.Errorf("sendCommand(%+v, %q) =\n %s\nwant\n %s", c.in, c.path, got, c.want)
+		}
+	}
+	if got := shellQuote(""); got != "''" {
+		t.Errorf("shellQuote(\"\") = %s, want ''", got)
+	}
 }

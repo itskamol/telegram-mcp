@@ -136,9 +136,13 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 	add(srv, "download_media", "Download Media", writeLocal,
 		"Save a message's attachment to disk and return its path. Allowed directories: "+roots+
 			". dir defaults to the first one; a relative dir is inside it. Existing files are never overwritten. "+
-			"A large file may answer status=downloading with the bytes so far: it goes on in the server, so call again "+
-			"with the same chat and message_id for progress or, once status=done, the final path. It is never "+
-			"downloaded twice at once; while it runs, a different dir or file_name is ignored.", s.downloadMedia)
+			"A large file may answer status=downloading with the bytes so far and eta_seconds: it goes on in the "+
+			"server, so call again with the same chat and message_id for progress or, once status=done, the final "+
+			"path. If you can run shell commands, prefer `telegram-mcp download --chat <chat> --message <id> "+
+			"[--dir <dir>]`: it does the same through this server, waits until the file is done, prints its path "+
+			"and exits (non-zero on failure), so it can run in the background. Do not poll the file: it appears "+
+			"only when complete, possibly as \"name (1)\". A message is never downloaded twice at once; while "+
+			"it runs, a different dir or file_name is ignored.", s.downloadMedia)
 
 	if fd != nil {
 		add(srv, "get_new_messages", "Get New Messages", readTelegram,
@@ -200,7 +204,14 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 		"Send a local file as a photo or document, with an optional caption. Only files inside "+roots+
 			" can be sent (a relative path is inside the first); hidden files are refused. To send text you hold "+
 			"(a report, a CSV) as a file, pass content and file_name instead of path: UTF-8 only, at most 1 MB, "+
-			"and file_name loses any directories. Pass idempotency_key so a retry cannot send twice.", s.sendFile)
+			"and file_name loses any directories. "+
+			"A large file may answer status=uploading with the bytes so far and eta_seconds: it goes on in the "+
+			"server, so call again with the same arguments for progress or, once status=sent, the message id. "+
+			"The same call again, or the same idempotency_key, is the same upload and never sends twice, also "+
+			"for 30 minutes after it was sent; to send the same file again on purpose, pass a new "+
+			"idempotency_key. If you can run shell commands, prefer `telegram-mcp send --chat <chat> --file "+
+			"<path> [--caption c] [--as-document] [--idempotency-key k]` for large files: it waits until the "+
+			"message is sent and prints its id, so you can run it in the background instead of calling again.", s.sendFile)
 	add(srv, "forward_messages", "Forward Messages", writeAdd,
 		"Forward messages (ids from list_messages of from_chat) to another chat, or into one of its forum topics with topic_id.", s.forwardMessages)
 	add(srv, "edit_message", "Edit Message", writeChange,
@@ -525,8 +536,17 @@ func (s *Server) listTopics(ctx context.Context, _ *mcp.CallToolRequest, in list
 // --- write tools ---
 
 type sentOut struct {
-	ChatID    int64 `json:"chat_id"`
-	MessageID int   `json:"message_id,omitempty"`
+	// Status is set by send_file only: "sent", or "uploading" while the
+	// upload goes on in the server.
+	Status    string `json:"status,omitempty"`
+	ChatID    int64  `json:"chat_id"`
+	MessageID int    `json:"message_id,omitempty"`
+	// While uploading: bytes sent so far, the file's size, seconds left at
+	// the speed so far (0 = not known yet), and what to do next.
+	Uploaded   int64  `json:"uploaded,omitempty"`
+	Size       int64  `json:"size,omitempty"`
+	EtaSeconds int64  `json:"eta_seconds,omitempty"`
+	Next       string `json:"next,omitempty"`
 	// AlreadySent is set when Telegram refused a repeated idempotency_key
 	// with an error instead of returning the original message; nothing
 	// was sent this time.

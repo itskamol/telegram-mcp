@@ -3,6 +3,8 @@ package mcpserver
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +12,11 @@ import (
 	"mime"
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -63,6 +69,10 @@ type downloadOut struct {
 	Size       int64  `json:"size"`
 	Downloaded int64  `json:"downloaded,omitempty"` // bytes so far, while downloading
 	MimeType   string `json:"mime_type,omitempty"`
+	// While downloading: seconds left at the speed so far (0 = not known
+	// yet), and what to do next, so an agent does not poll the file.
+	EtaSeconds int64  `json:"eta_seconds,omitempty"`
+	Next       string `json:"next,omitempty"`
 }
 
 func (s *Server) downloadMedia(ctx context.Context, _ *mcp.CallToolRequest, in downloadIn) (*mcp.CallToolResult, downloadOut, error) {
@@ -99,8 +109,15 @@ func (s *Server) downloadMedia(ctx context.Context, _ *mcp.CallToolRequest, in d
 	select {
 	case <-j.done:
 	default:
+		got := j.downloaded()
 		return nil, downloadOut{Status: "downloading", Path: j.info.planned, Size: j.info.size,
-			Downloaded: j.downloaded(), MimeType: j.info.mime}, nil
+			Downloaded: got, MimeType: j.info.mime,
+			EtaSeconds: etaSeconds(got, j.info.size, time.Since(j.started)),
+			Next: fmt.Sprintf("Not done yet. Call download_media again with the same chat and message_id; "+
+				"each call waits up to about 45 s. From a shell, `telegram-mcp download --chat %s --message %d` "+
+				"waits until it is done and prints the path. Do not poll the file: it appears at path "+
+				"(or a \"name (1)\" variant) only when complete.", in.Chat, in.MessageID),
+		}, nil
 	}
 	path, err := j.result()
 	if err != nil {
@@ -237,6 +254,8 @@ type uploadSource struct {
 	text  bool        // inline content: always a document, never a photo
 	audit audit.Entry // what the audit line says about the file
 	close func() error
+	path  string // the real path on disk; empty for inline content
+	ident string // what makes these bytes this upload, for the job key
 }
 
 // diskSource opens path through the path guard, the guard against
@@ -247,7 +266,8 @@ func diskSource(roots []string, path string) (uploadSource, error) {
 		return uploadSource{}, err
 	}
 	return uploadSource{name: fi.Name(), size: fi.Size(), body: f, at: f, close: f.Close,
-		audit: audit.Entry{Path: f.Name(), Size: fi.Size()}}, nil
+		audit: audit.Entry{Path: f.Name(), Size: fi.Size()}, path: f.Name(),
+		ident: fmt.Sprintf("path\x00%s\x00%d\x00%d", f.Name(), fi.Size(), fi.ModTime().UnixNano())}, nil
 }
 
 // inlineSource makes a file of content. Nothing is read from disk, so
@@ -268,11 +288,17 @@ func inlineSource(content, fileName string) (uploadSource, error) {
 	}
 	size := int64(len(content))
 	r := strings.NewReader(content)
+	sum := sha256.Sum256([]byte(content))
 	return uploadSource{name: name, size: size, body: r, at: r, text: true, close: func() error { return nil },
-		audit: audit.Entry{FileName: name, Size: size}}, nil
+		audit: audit.Entry{FileName: name, Size: size},
+		ident: "content\x00" + name + "\x00" + hex.EncodeToString(sum[:])}, nil
 }
 
 func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFileIn) (*mcp.CallToolResult, sentOut, error) {
+	// The source check comes first: for a path it is the guard against
+	// exfiltration. It runs on every call, so a path that is no longer
+	// allowed is refused before any job is looked up. The job sends the
+	// bytes opened here.
 	var src uploadSource
 	var err error
 	switch {
@@ -288,7 +314,12 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 	if err != nil {
 		return nil, sentOut{}, err
 	}
-	defer src.close()
+	handedOver := false
+	defer func() {
+		if !handedOver {
+			src.close()
+		}
+	}()
 	if src.size == 0 {
 		return nil, sentOut{}, errors.New("file is empty")
 	}
@@ -313,12 +344,111 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 		AsPhoto: !in.AsDocument && !src.text && src.size <= maxPhotoSize &&
 			(mimeType == "image/jpeg" || mimeType == "image/png" || mimeType == "image/webp"),
 	}
-	key := scopedKey("send_file", r.Marked, in.IdempotencyKey)
-	id, err := s.svc.SendFile(ctx, r, up, caption, in.ReplyTo, in.TopicID, tele.RandomID(key, 0))
-	e := src.audit
-	e.Tool, e.ChatID = "send_file", r.Marked
-	return s.sentEntry(e, id, in.ReplyTo, err)
+	up.Uploaded = &atomic.Int64{}
+
+	planned := src.path
+	if planned == "" {
+		planned = src.name
+	}
+	key := jobKey{chat: r.Marked, ref: uploadRef(in, src.ident)}
+	info := jobInfo{kind: kindUpload, planned: planned, size: src.size, mime: mimeType}
+	j, created, err := s.downloads.startOrFind(key, info, func(ctx context.Context, j *job) (string, error) {
+		defer src.close()
+		j.setProgress(byteCount{up.Uploaded})
+		id, err := s.svc.SendFile(ctx, r, up, caption, in.ReplyTo, in.TopicID,
+			tele.RandomID(scopedKey("send_file", r.Marked, in.IdempotencyKey), 0))
+		if err != nil && ctx.Err() != nil {
+			err = context.Cause(ctx) // server stopped, stalled or too long
+		}
+		// The job writes the audit line, once, whoever is still waiting.
+		e := src.audit
+		e.Tool, e.ChatID = "send_file", r.Marked
+		_, out, err := s.sentEntry(e, id, in.ReplyTo, err)
+		j.value = out
+		return "", err
+	})
+	if err != nil {
+		return nil, sentOut{}, err
+	}
+	handedOver = created
+	if err := s.downloads.waitFor(ctx, j); err != nil {
+		return nil, sentOut{}, err
+	}
+	select {
+	case <-j.done:
+	default:
+		got := j.downloaded()
+		next := "Not sent yet. Call send_file again with the same arguments; each call waits up to about 45 s. " +
+			"It is the same upload, so the message is never sent twice."
+		if src.path != "" {
+			next = fmt.Sprintf("Not sent yet. Call send_file again with the same arguments; each call waits up "+
+				"to about 45 s. From a shell, `%s` waits until it is sent and prints the message id. Either way "+
+				"it is the same upload, so the message is never sent twice.", sendCommand(in, src.path))
+		}
+		return nil, sentOut{Status: "uploading", ChatID: r.Marked, Uploaded: got, Size: j.info.size,
+			EtaSeconds: etaSeconds(got, j.info.size, time.Since(j.started)), Next: next}, nil
+	}
+	if _, err := j.result(); err != nil {
+		s.downloads.forget(j) // reported now; the next call tries again
+		return nil, sentOut{}, err
+	}
+	out := j.value.(sentOut)
+	out.Status = "sent"
+	return nil, out, nil
 }
+
+// uploadRef identifies a send_file job: its idempotency_key or, without
+// one, everything that makes the message, so a repeated call while it
+// uploads, or soon after, is the same job and never sends twice.
+func uploadRef(in sendFileIn, ident string) string {
+	if in.IdempotencyKey != "" {
+		return "key\x00" + in.IdempotencyKey
+	}
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%v\x00%d\x00%d",
+		ident, in.Caption, in.ParseMode, in.AsDocument, in.ReplyTo, in.TopicID))
+	return "args\x00" + hex.EncodeToString(sum[:])
+}
+
+// sendCommand is the telegram-mcp send command that joins the upload in:
+// every argument uploadRef uses, with the real path, quoted for a POSIX
+// shell.
+func sendCommand(in sendFileIn, real string) string {
+	args := []string{"telegram-mcp", "send", "--chat", shellQuote(string(in.Chat)), "--file", shellQuote(real)}
+	for _, a := range [][2]string{{"--caption", in.Caption}, {"--parse-mode", in.ParseMode}} {
+		if a[1] != "" {
+			args = append(args, a[0], shellQuote(a[1]))
+		}
+	}
+	if in.AsDocument {
+		args = append(args, "--as-document")
+	}
+	if in.ReplyTo != 0 {
+		args = append(args, "--reply-to", strconv.Itoa(in.ReplyTo))
+	}
+	if in.TopicID != 0 {
+		args = append(args, "--topic-id", strconv.Itoa(in.TopicID))
+	}
+	if in.IdempotencyKey != "" {
+		args = append(args, "--idempotency-key", shellQuote(in.IdempotencyKey))
+	}
+	return strings.Join(args, " ")
+}
+
+// shellQuote leaves a plain word as it is and single-quotes anything else.
+func shellQuote(s string) string {
+	plain := s != "" && !strings.ContainsFunc(s, func(r rune) bool {
+		return !(r < utf8.RuneSelf && (unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("@%+=:,./_-", r)))
+	})
+	if plain {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// byteCount reports a counter as a job's progress.
+type byteCount struct{ n *atomic.Int64 }
+
+func (b byteCount) Written() int64 { return b.n.Load() }
 
 // sniffMIME guesses the type from the extension, then from the content.
 func sniffMIME(body io.ReaderAt, name string) string {

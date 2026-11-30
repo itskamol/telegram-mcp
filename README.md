@@ -36,6 +36,40 @@ On Linux the session key is kept in the Secret Service (GNOME Keyring,
 KWallet) over D-Bus, so a desktop session or a running keyring daemon is
 needed; on a headless server `login` fails until one is available.
 
+### Downloads from a shell
+
+```bash
+telegram-mcp download --chat me --message 171862 [--dir sub] [--file-name name]
+```
+
+Downloads a message's attachment through the running server (the one an
+MCP client started), with the same limits and allowed directories as
+`download_media`, and waits until it is done: progress goes to stderr,
+the final path to stdout, and the exit status is 1 on failure. An agent
+that can run shell commands can start it in the background and be told
+when it exits, instead of calling `download_media` again and again or
+polling the file (which appears only when complete). It opens no
+Telegram connection of its own and uses the read-only socket. Stopping it
+stops the waiting only: the download goes on in the server.
+
+### Sends from a shell
+
+```bash
+telegram-mcp send --chat me --file report.pdf [--caption "…"] [--parse-mode markdown]
+                  [--as-document] [--reply-to N] [--topic-id N] [--idempotency-key K]
+```
+
+Sends a file through the running server, with the same limits and
+allowed directories as `send_file`, and waits until it is sent: progress
+goes to stderr, the message id to stdout, and the exit status is 1 on
+failure. A relative `--file` that exists in the current directory is
+taken from there. It uses the full socket, since sending is a write, so a
+`read_only` server refuses it. It adds no idempotency key of its own: the
+server keys an upload by its arguments, so running the same command again
+(or the command a `send_file` "uploading" answer gives) joins the same
+upload and never sends twice within 30 minutes. Stopping it stops the
+waiting only: the upload goes on in the server.
+
 ### Update
 
 ```bash
@@ -464,7 +498,14 @@ max_upload_mb = 50                       # per send_file file
 - `send_file` is the risky direction (local files leave the machine), so it
   only reads regular files inside `allowed_roots`, refuses hidden paths such
   as `.env` or `.ssh/` (also through symlinks), and checks that the file it
-  opened is the one it validated.
+  opened is the one it validated. A send that takes longer than about 45 s
+  goes on in the server (at most 2 at a time, apart from downloads), and
+  sends the file the first call checked and opened, never a file put at that
+  path later; the same call again returns progress or the message. The same
+  call, or the same `idempotency_key`, never sends twice, also within 30
+  minutes after it was sent. One audit line per send, when it ends.
+  `telegram-mcp send` uses the server's full socket and is refused when the
+  server runs `read_only` (it has no `send_file` then).
 - `send_file` can also send text the agent already holds: `content` and
   `file_name` in place of `path` (exactly one of `path` and `content`).
   Nothing is read from disk, so `allowed_roots` does not apply to it; the
