@@ -62,8 +62,7 @@ type feedFilterIn struct {
 
 type feedFilterOut struct {
 	Consumer string `json:"consumer"`
-	feed.Filter
-	Cursor int64 `json:"cursor" jsonschema:"this consumer's acknowledged position; the filter applies to messages after it"`
+	feed.Health
 }
 
 func (s *Server) setFeedFilter(ctx context.Context, _ *mcp.CallToolRequest, in feedFilterIn) (*mcp.CallToolResult, feedFilterOut, error) {
@@ -71,11 +70,18 @@ func (s *Server) setFeedFilter(ctx context.Context, _ *mcp.CallToolRequest, in f
 	if err != nil {
 		return nil, feedFilterOut{}, err
 	}
-	f, cursor, err := s.setFilter(ctx, consumer, in)
+	// With only a name this is a health read: it must not create the
+	// consumer, which a later prune would then charge with losses.
+	if in.ChatIDs != nil || in.Direction != "" || in.Wake != "" || in.WakeFrom != nil {
+		if _, _, err := s.setFilter(ctx, consumer, in); err != nil {
+			return nil, feedFilterOut{}, err
+		}
+	}
+	h, err := s.feed.Consumers.Health(ctx, consumer)
 	if err != nil {
 		return nil, feedFilterOut{}, err
 	}
-	return nil, feedFilterOut{Consumer: consumer, Filter: f, Cursor: cursor}, nil
+	return nil, feedFilterOut{Consumer: consumer, Health: h}, nil
 }
 
 // setFilter checks and stores a consumer's filter; omitted parts keep
