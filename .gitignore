@@ -5,3 +5,4 @@
 *.db.lock
 config.toml
 .env
+.scratch/
