@@ -33,12 +33,13 @@ type Telegram struct {
 	msgs     []*tg.Message
 	requests []bin.Encoder
 	fail     map[uint32]error
+	stall    map[uint32]bool
 	parts    map[int64]map[int][]byte // uploaded file id -> part -> bytes
 }
 
 // New returns a fake account logged in as self.
 func New(self *tg.User) *Telegram {
-	return &Telegram{self: self, users: []*tg.User{self}, fail: map[uint32]error{}, parts: map[int64]map[int][]byte{}}
+	return &Telegram{self: self, users: []*tg.User{self}, fail: map[uint32]error{}, stall: map[uint32]bool{}, parts: map[int64]map[int][]byte{}}
 }
 
 // Self is the logged-in user.
@@ -89,6 +90,14 @@ func (f *Telegram) Fail(typeID uint32, err error) {
 	f.fail[typeID] = err
 }
 
+// Stall makes every request of the given type go unanswered until its
+// context ends, as when Telegram does not answer; false answers again.
+func (f *Telegram) Stall(typeID uint32, on bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stall[typeID] = on
+}
+
 // Requests returns every request so far, oldest first.
 func (f *Telegram) Requests() []bin.Encoder {
 	f.mu.Lock()
@@ -126,12 +135,20 @@ func joinParts(parts map[int][]byte) []byte {
 }
 
 // Invoke implements tg.Invoker.
-func (f *Telegram) Invoke(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+func (f *Telegram) Invoke(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, in)
-	if t, ok := in.(interface{ TypeID() uint32 }); ok && f.fail[t.TypeID()] != nil {
-		return f.fail[t.TypeID()]
+	if t, ok := in.(interface{ TypeID() uint32 }); ok {
+		if f.stall[t.TypeID()] {
+			f.mu.Unlock() // other requests and Requests go on meanwhile
+			<-ctx.Done()
+			f.mu.Lock()
+			return ctx.Err()
+		}
+		if f.fail[t.TypeID()] != nil {
+			return f.fail[t.TypeID()]
+		}
 	}
 	reply, err := f.answer(in)
 	if err != nil {
