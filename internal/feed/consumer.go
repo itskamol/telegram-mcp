@@ -129,15 +129,15 @@ func (c *Consumers) settle(ctx context.Context, consumer string, ack int64, limi
 	for {
 		// Take the signal before reading, as in Next.
 		changed := c.store.Changed()
-		p, err := c.store.probe(ctx, consumer, ack)
+		p, err := c.store.pending(ctx, consumer, ack)
 		if err != nil {
 			return Batch{}, err
 		}
-		if p.gap {
+		if p.Lost > 0 {
 			return c.store.fetch(ctx, consumer, ack, limit, true)
 		}
-		if p.waking && p.top > top {
-			quiet, top = c.clock.After(settle), p.top
+		if len(p.Chats) > 0 && p.Last > top {
+			quiet, top = c.clock.After(settle), p.Last
 		}
 		select {
 		case <-changed:
@@ -185,8 +185,9 @@ func (c *Consumers) Health(ctx context.Context, consumer string) (Health, error)
 	return h, nil
 }
 
-// SetFilter changes what a consumer reads and what wakes it; see
-// Store.SetFilter. Chats must already be resolved and inside the scope.
+// SetFilter changes what a consumer reads and what wakes it, as
+// Store.SetFilter describes. Chats must already be resolved and inside the
+// scope.
 func (c *Consumers) SetFilter(ctx context.Context, consumer string, change FilterChange) (Filter, int64, error) {
-	return c.store.ChangeFilter(ctx, consumer, change)
+	return c.store.SetFilter(ctx, consumer, change)
 }

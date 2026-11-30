@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 )
 
-// Querier is a connection the pending query reads through, such as the
-// read-only connection of `telegram-mcp watch`.
+// Querier is a connection the pending query reads through: the store's
+// database or transaction, or the read-only connection of
+// `telegram-mcp watch`.
 type Querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -48,13 +50,24 @@ type Pending struct {
 	// acknowledged offset, waking or quiet, or 0 if there is none: a settle
 	// restarts whenever it grows.
 	Last int64
+	// Waking counts the waking messages after the given seq, over every
+	// chat; Quiet the quiet ones after the acknowledged offset.
+	Waking, Quiet int
+	// Lost is the consumer's unacknowledged loss, which ends a wait or a
+	// settle like a waking message.
+	Lost int64
 }
 
-// consumerRow is a consumer's offset and filter as a database of any
-// version stores them.
+// consumerRow is a consumer as a database of any version stores it: its
+// offsets, its loss, whether it chose its chats, and its filter. It holds
+// the ack rule, so every reader applies it the same way.
 type consumerRow struct {
 	Offset
-	filter filterRow
+	delivered         int64
+	lost, lostThrough int64
+	chosen            bool
+	lastRead          int64
+	filter            filterRow
 	// directed is false on a database older than the direction column,
 	// which has no feed_messages.out either; wakeable is false on one older
 	// than the wake columns, which has no mentions_me, reply_to_me or
@@ -63,30 +76,53 @@ type consumerRow struct {
 }
 
 // consumerSelects are the consumer columns of each schema version, newest
-// first. Columns of feed_messages were always added before the consumer
-// column that uses them, so a consumer column proves its message columns.
+// first, in the order the store's added list adds them. Only
+// `telegram-mcp watch` meets an older one: the store migrates its database
+// when it opens it. Columns of feed_messages were always added before the
+// consumer column that uses them, so a consumer column proves its message
+// columns. A consumer from before chats_chosen counts as having chosen, as
+// the migration fills it in.
 var consumerSelects = []struct {
 	columns            string
 	directed, wakeable bool
 }{
-	{`committed, ` + filterColumns, true, true},
-	{`committed, chat_ids, direction`, true, false},
-	{`committed, chat_ids`, false, false},
-	{`committed`, false, false},
+	{`committed, delivered, chat_ids, direction, chats_chosen, lost, lost_through, wake, wake_from, last_read`, true, true},
+	{`committed, delivered, chat_ids, direction, chats_chosen, lost, lost_through, wake, wake_from`, true, true},
+	{`committed, delivered, chat_ids, direction, chats_chosen, lost, lost_through`, true, false},
+	{`committed, delivered, chat_ids, direction, chats_chosen`, true, false},
+	{`committed, delivered, chat_ids, direction`, true, false},
+	{`committed, delivered, chat_ids`, false, false},
+	{`committed, delivered`, false, false},
 }
 
-// readConsumer reads a consumer's offset and filter. A database of an older
-// server lacks some of the filter; what it lacks reads as the default.
+// dest is where each consumer column scans to.
+func (r *consumerRow) dest(columns string) []any {
+	to := map[string]any{
+		"committed": &r.Committed, "delivered": &r.delivered, "lost": &r.lost, "lost_through": &r.lostThrough,
+		"chats_chosen": &r.chosen, "last_read": &r.lastRead,
+		"chat_ids": &r.filter.chats, "direction": &r.filter.direction, "wake": &r.filter.wake, "wake_from": &r.filter.wakeFrom,
+	}
+	var d []any
+	for _, c := range strings.Split(columns, ", ") {
+		d = append(d, to[c])
+	}
+	return d
+}
+
+// readConsumer reads a consumer. A consumer without a row, or a database
+// without the feed, reads as a new consumer would: every chat, both
+// directions, waking for every message, chats not chosen.
 func readConsumer(ctx context.Context, q Querier, account, consumer string) (consumerRow, error) {
 	for _, sel := range consumerSelects {
 		r := consumerRow{filter: newFilterRow(), directed: sel.directed, wakeable: sel.wakeable}
-		dest := append([]any{&r.Committed}, r.filter.dest()...)[:countColumns(sel.columns)]
+		r.chosen = !strings.Contains(sel.columns, "chats_chosen") // read below when the column exists
 		err := q.QueryRowContext(ctx, `SELECT `+sel.columns+` FROM feed_consumers WHERE account = ? AND name = ?`,
-			account, consumer).Scan(dest...)
+			account, consumer).Scan(r.dest(sel.columns)...)
 		switch {
 		case isNoColumn(err):
 			continue
 		case errors.Is(err, sql.ErrNoRows):
+			r.chosen = false
 			return r, nil
 		case isNoTable(err):
 			return consumerRow{filter: newFilterRow()}, nil
@@ -99,16 +135,28 @@ func readConsumer(ctx context.Context, q Querier, account, consumer string) (con
 	return consumerRow{filter: newFilterRow()}, nil
 }
 
-// countColumns counts the comma-separated columns of a select list.
-func countColumns(cols string) int {
-	n := 1
-	for _, c := range cols {
-		if c == ',' {
-			n++
-		}
+// acknowledge applies an ack in memory: one ahead of what was delivered is
+// refused, and the committed offset never goes back.
+func (r *consumerRow) acknowledge(ack int64) error {
+	if ack > r.delivered {
+		return ErrAckAhead
 	}
-	return n
+	r.Committed = max(r.Committed, ack)
+	return nil
 }
+
+// loss is the consumer's unacknowledged loss: once acknowledged past the
+// last lost seq, it is gone.
+func (r consumerRow) loss() int64 {
+	if r.Committed >= r.lostThrough {
+		return 0
+	}
+	return r.lost
+}
+
+// mustChoose reports, under watch_all, a consumer that never chose its
+// chats: it is told nothing, or it would hear of every chat.
+func (r consumerRow) mustChoose(watchAll bool) bool { return watchAll && !r.chosen }
 
 // reads is the consumer's read filter as an SQL condition and its
 // arguments.
@@ -131,24 +179,28 @@ func (r consumerRow) wakes() (string, []any) {
 	return wakes, []any{r.filter.wake, r.filter.wakeFrom}
 }
 
-// readOffset reads a consumer's acknowledged offset.
-func readOffset(ctx context.Context, q Querier, account, consumer string) (Offset, error) {
-	r, err := readConsumer(ctx, q, account, consumer)
-	return r.Offset, err
-}
-
-// pendingAfter reads what consumer has pending: per chat, the waking
-// messages after seq after (and after its acknowledged offset), and the
-// quiet messages after the acknowledged offset. It reads in one statement
-// and closes its rows before returning, so the caller holds no read
-// transaction afterwards. Missing feed tables read as nothing pending.
-func pendingAfter(ctx context.Context, q Querier, account, consumer string, after int64) (Pending, error) {
+// pendingAfter reads consumer and what it has pending; see
+// consumerRow.pending. Under watchAll a consumer that has not chosen its
+// chats has nothing pending, loss included, as get_new_messages refuses it.
+func pendingAfter(ctx context.Context, q Querier, account, consumer string, after int64, watchAll bool) (Pending, error) {
 	r, err := readConsumer(ctx, q, account, consumer)
 	if err != nil {
 		return Pending{}, err
 	}
+	if r.mustChoose(watchAll) {
+		return Pending{Offset: r.Offset, Top: after}, nil
+	}
+	return r.pending(ctx, q, account, after)
+}
+
+// pending is the one pending query: per chat, the waking messages after seq
+// after (and after the acknowledged offset), and the quiet messages after
+// the acknowledged offset. It reads in one statement and closes its rows
+// before returning, so on a plain connection the caller holds no read
+// transaction afterwards. Missing feed tables read as nothing pending.
+func (r consumerRow) pending(ctx context.Context, q Querier, account string, after int64) (Pending, error) {
 	fresh := max(after, r.Committed)
-	p := Pending{Offset: r.Offset, Top: after}
+	p := Pending{Offset: r.Offset, Top: after, Lost: r.loss()}
 	read, readArgs := r.reads()
 	wake, wakeArgs := r.wakes()
 	args := append(append(wakeArgs, fresh, account, r.Committed), readArgs...)
@@ -179,6 +231,8 @@ func pendingAfter(ctx context.Context, q Querier, account, consumer string, afte
 			return Pending{}, err
 		}
 		p.Last = max(p.Last, last)
+		p.Waking += c.Count
+		p.Quiet += c.Quiet
 		if c.Count == 0 {
 			continue // quiet messages alone wake nobody
 		}

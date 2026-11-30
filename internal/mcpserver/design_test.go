@@ -202,7 +202,7 @@ func TestOwnDeletesLeaveTheBuffer(t *testing.T) {
 		chat int64
 		id   int
 	}{{storage.KindChannel, group, 187}, {storage.KindChannel, group, 188}, {storage.KindUser, 5, 187}} {
-		if _, err := store.Upsert(ctx, m.kind, 0, tele.Message{ChatID: m.chat, ID: m.id}, now); err != nil {
+		if _, err := store.UpsertRecord(ctx, m.kind, 0, feed.Record{Message: tele.Message{ChatID: m.chat, ID: m.id}}, now); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -211,7 +211,7 @@ func TestOwnDeletesLeaveTheBuffer(t *testing.T) {
 	if err := s.forgetDeleted(ctx, tele.Resolved{Kind: storage.KindChannel, Marked: group}, []int{187}); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := store.Fetch(ctx, "c", 0, 10)
+	b, _ := feed.NewConsumers(store, feed.Scope{}, feed.SystemClock).Next(ctx, "c", feed.Request{Limit: 10})
 	left := map[string]bool{}
 	for _, it := range b.Items {
 		left[fmt.Sprintf("%d/%d", it.ChatID, it.ID)] = true

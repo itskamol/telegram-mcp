@@ -52,8 +52,8 @@ func waitFeed(t *testing.T, clock feed.Clock) *Feed {
 
 func storeMsg(t *testing.T, fd *Feed, id int) {
 	t.Helper()
-	if _, err := fd.Store.Upsert(context.Background(), storage.KindUser, 0,
-		tele.Message{ChatID: 5, ID: id, Text: "hi"}, int(time.Now().Unix())); err != nil {
+	if _, err := fd.Store.UpsertRecord(context.Background(), storage.KindUser, 0,
+		feed.Record{Message: tele.Message{ChatID: 5, ID: id, Text: "hi"}}, int(time.Now().Unix())); err != nil {
 		t.Error(err)
 	}
 }
@@ -220,7 +220,7 @@ func TestDeleteAndPruneDuringAWait(t *testing.T) {
 	if n, err := fd.Store.Prune(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 {
 		t.Fatal(n, err)
 	}
-	if _, err := fd.Store.Upsert(ctx, storage.KindUser, 0, tele.Message{ChatID: 5, ID: 3, Text: "new"},
+	if _, err := fd.Store.UpsertRecord(ctx, storage.KindUser, 0, feed.Record{Message: tele.Message{ChatID: 5, ID: 3, Text: "new"}},
 		int(time.Now().Add(2*time.Hour).Unix())); err != nil {
 		t.Fatal(err)
 	}

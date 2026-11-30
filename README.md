@@ -247,7 +247,9 @@ chooses its chats with `set_feed_filter` (see Filters below).
   - a wait that ends with no waking message returns no messages and
     `pending: n`, the number of quiet messages waiting, and the cursor does
     not move;
-  - every message carries `wakes: true|false`.
+  - every message carries `wakes: true|false`;
+  - a pending loss (`gap`, `lost`) ends a wait, or a settle, at once under
+    any wake filter: a loss must reach the agent even when nothing wakes.
 
   Acknowledging a batch moves the cursor past its quiet messages too.
   `telegram-mcp watch` follows the same wake filter.
@@ -314,7 +316,8 @@ chooses its chats with `set_feed_filter` (see Filters below).
   buffer first; when it is not there, the server fetches it from Telegram
   once (2-second timeout, remembered for later replies to it). A fetch
   that fails, times out or meets a flood wait is not retried or waited
-  out; after a timeout or flood wait no target is fetched for 30 seconds.
+  out; after a timeout or flood wait no target is fetched for 30 seconds,
+  and a target whose fetch failed is not tried again for a minute.
   Then `reply` holds only its `id` and `reply_to_me` is false. A message in a forum topic is not a reply unless
   it replies inside the topic. Messages buffered by an older version read
   as not addressed.
@@ -343,7 +346,7 @@ telegram-mcp watch --consumer default
 {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1,"quiet":3}
 ```
 
-- `watch` asks the same query as `get_new_messages`, so a line always means
+- `watch` asks the same query as `get_new_messages`, so a chat line always means
   the next read holds a waking message. Only messages the consumer's read
   filter lets through count: its `chat_ids` (all watched chats if it has
   none) and `direction`, so a consumer set to `in` is not woken by the
@@ -359,6 +362,14 @@ telegram-mcp watch --consumer default
   new. `quiet` is how many of the chat's messages the next read also holds
   that do not wake (always 0 with `wake: "all"`). The agent then calls
   `get_new_messages(consumer, ack_cursor)` to read and acknowledge.
+- **Loss**: when messages the consumer would have read expired before it
+  acknowledged them, `watch` prints `{"lost":3}`, ahead of any chat line,
+  whatever the wake filter: the next `get_new_messages` answers at once
+  with `gap: true` and the same `lost`. The line comes once when a loss
+  appears or grows; the 5-minute reminder (below) does not repeat it, as
+  the batch it leads to reports the loss anyway. After an ack past the
+  loss, a new loss prints again. A loss ends a settle at
+  once, as it ends a `settle_seconds` wait.
 - A filter change with `set_feed_filter` applies to a running `watch` at
   once; switching to `wake: "all"` announces quiet messages already pending.
 - **Settle**: `--settle 30s` wakes the agent once per burst instead of once
@@ -388,15 +399,17 @@ telegram-mcp watch --consumer default
 - It never writes and never acknowledges; delivery guarantees stay with the
   consumer's server-side offset. Waking messages left unacknowledged for 5
   minutes are announced again in the same format, so an
-  agent that died mid-batch is woken again; quiet messages alone never are.
+  agent that died mid-batch is woken again; quiet messages alone, or a
+  loss line, never are.
   The 5 minutes count from the printed line, not from a settle, and a
   reminder is not settled again; one that falls due while a new burst
   settles comes with that burst's line.
   Unacknowledged waking messages from before `watch` started are announced
   at once.
 - It reads databases written by an older server, without the chat filter,
-  direction or wake columns: what is missing reads as the default (every
-  chat, both directions, every message wakes).
+  direction, chats-chosen, loss or wake columns: what is missing reads as
+  the default (every chat, both directions, chats chosen, no loss, every
+  message wakes), and what exists is read.
 - It reads the database read-only next to the running server, without the
   profile lock, and holds no read transaction between checks, so the
   server's WAL checkpoints are never blocked. It checks `PRAGMA
@@ -477,8 +490,9 @@ max_upload_mb = 50                       # per send_file file
   shows zero for `pending`, `pending_waking`, `lost` and `dead_letters`
   until then, so the counts cannot tell it about other chats either.
   Consumers that existed before this rule keep reading as they
-  did. `watch` cannot tell and still announces such a consumer's chats, ids
-  only; the agent then gets the refusal.
+  did. `telegram-mcp watch` reads `watch_all` from the same `config.toml`
+  and prints nothing for such a consumer, not even a loss, until it
+  chooses its chats.
 
 ## Where files live
 

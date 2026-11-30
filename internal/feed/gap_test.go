@@ -18,7 +18,7 @@ var (
 
 func putOld(t *testing.T, s *Store, m tele.Message) {
 	t.Helper()
-	if _, err := s.Upsert(context.Background(), storage.KindChannel, 0, m, oldDate); err != nil {
+	if _, err := s.UpsertRecord(context.Background(), storage.KindChannel, 0, Record{Message: m}, oldDate); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -46,7 +46,7 @@ func TestPruningAnotherChatIsNoGap(t *testing.T) {
 	c := NewConsumers(s, Scope{}, SystemClock)
 	ctx := context.Background()
 	const other = -1001234
-	if _, _, err := s.SetFilter(ctx, "pos", &[]int64{group}, ""); err != nil {
+	if _, _, err := s.SetFilter(ctx, "pos", FilterChange{Chats: &[]int64{group}}); err != nil {
 		t.Fatal(err)
 	}
 	put(t, s, storage.KindChannel, msg(group, 1, 0, "a"))
@@ -67,7 +67,7 @@ func TestPruningUnreadMessagesIsALoss(t *testing.T) {
 	c := NewConsumers(s, Scope{}, SystemClock)
 	ctx := context.Background()
 	const other = -1001234
-	if _, _, err := s.SetFilter(ctx, "pos", &[]int64{group}, ""); err != nil {
+	if _, _, err := s.SetFilter(ctx, "pos", FilterChange{Chats: &[]int64{group}}); err != nil {
 		t.Fatal(err)
 	}
 	putOld(t, s, msg(group, 1, 0, "read"))
@@ -124,10 +124,10 @@ func TestPruningTheOtherDirectionIsNoGap(t *testing.T) {
 	s := newStore(t)
 	c := NewConsumers(s, Scope{}, SystemClock)
 	ctx := context.Background()
-	if _, _, err := s.SetFilter(ctx, "in", nil, DirectionIn); err != nil {
+	if _, _, err := s.SetFilter(ctx, "in", FilterChange{Direction: DirectionIn}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.SetFilter(ctx, "both", nil, DirectionBoth); err != nil {
+	if _, _, err := s.SetFilter(ctx, "both", FilterChange{Direction: DirectionBoth}); err != nil {
 		t.Fatal(err)
 	}
 	mine := msg(group, 1, 0, "mine")

@@ -69,7 +69,11 @@ consumer's wake filter wakes on, ids only:
   {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1,"quiet":3}
 first_id and last_id are Telegram message ids, not get_new_messages
 cursors; edits says how many of count are edits of earlier messages; quiet
-counts the chat's pending messages that do not wake. watch never acknowledges anything: read and ack with
+counts the chat's pending messages that do not wake. When messages the
+consumer would have read expired unacknowledged, it prints {"lost":3} once,
+ending any settle; get_new_messages then reports gap and the same lost.
+Under watch_all a consumer that has not chosen its chats gets no lines.
+watch never acknowledges anything: read and ack with
 get_new_messages for the same consumer. Waking messages left unacknowledged for
 5 minutes are announced again. With --settle 30s, a burst prints once its
 chats have been quiet for 30s, and by --max-wait at the latest. It runs until stopped (Ctrl-C, SIGTERM or
@@ -591,10 +595,16 @@ func runWatch(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	// watch_all decides, as in the server, whether a consumer must choose
+	// its chats before it hears of any.
+	cfg, err := config.Load(paths)
+	if err != nil {
+		return err
+	}
 	w := &feed.Watcher{
 		Path: paths.DB, Account: o.account, Consumer: o.consumer,
 		Every: 500 * time.Millisecond, Stale: 5 * time.Minute,
-		Settle: o.settle, MaxWait: o.maxWait, Out: os.Stdout,
+		Settle: o.settle, MaxWait: o.maxWait, WatchAll: cfg.WatchAll, Out: os.Stdout,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 	}
 	return w.Run(ctx)

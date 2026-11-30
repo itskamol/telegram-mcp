@@ -2,6 +2,7 @@ package feed
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -254,5 +255,30 @@ func TestSettleWithoutAWaitIsRefused(t *testing.T) {
 	_, err := f.c.Next(context.Background(), "c", Request{Settle: 2 * time.Second})
 	if err == nil || !strings.Contains(err.Error(), "wait") {
 		t.Fatalf("err = %v, want a refusal naming the wait", err)
+	}
+}
+
+// A settle refuses an ack ahead of what was delivered, as a plain read does.
+func TestSettleRefusesAnAckAhead(t *testing.T) {
+	f := newSettleFixture(t)
+	_, err := f.c.Next(context.Background(), "c", Request{Ack: 99, Wait: 10 * time.Second, Settle: time.Second})
+	if !errors.Is(err, ErrAckAhead) {
+		t.Fatalf("err %v, want ErrAckAhead", err)
+	}
+}
+
+// A loss ends a settle at once, under any wake filter: the agent must hear
+// of it.
+func TestSettleEndsAtOnceForALoss(t *testing.T) {
+	s := newStore(t)
+	c := NewConsumers(s, Scope{}, newFakeClock()) // never advanced
+	if _, _, err := s.SetFilter(context.Background(), "c", FilterChange{Wake: WakeAddressed}); err != nil {
+		t.Fatal(err)
+	}
+	putOld(t, s, msg(group, 1, 0, "quiet, unread"))
+	prune(t, s)
+	b, err := c.Next(context.Background(), "c", Request{Wait: 10 * time.Second, Settle: time.Second})
+	if err != nil || !b.Gap || b.Lost != 1 || len(b.Items) != 0 {
+		t.Fatalf("settle with a loss pending: %+v %v", b, err)
 	}
 }

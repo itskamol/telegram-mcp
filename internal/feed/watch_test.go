@@ -103,8 +103,8 @@ func writer(t *testing.T, path string) (*storage.DB, *Store) {
 
 func add(t *testing.T, s *Store, chat int64, id, edit int) {
 	t.Helper()
-	if _, err := s.Upsert(context.Background(), storage.KindChannel, 0,
-		tele.Message{ChatID: chat, ID: id, EditDate: edit}, int(time.Now().Unix())); err != nil {
+	if _, err := s.UpsertRecord(context.Background(), storage.KindChannel, 0,
+		Record{Message: tele.Message{ChatID: chat, ID: id, EditDate: edit}}, int(time.Now().Unix())); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -168,7 +168,7 @@ func TestWatchAnnouncesUnacknowledgedBacklogAtStart(t *testing.T) {
 	defer db.Close()
 	add(t, s, watched, 10, 0)
 	add(t, s, watched, 11, 0)
-	b, _ := s.Fetch(context.Background(), "default", 0, 1) // delivered 10, acked nothing
+	b, _ := readNow(s, context.Background(), "default", 0, 1) // delivered 10, acked nothing
 	add(t, s, watched, 12, 0)
 	_ = b
 
@@ -224,7 +224,7 @@ func TestWatchReannouncesStaleAndStopsAfterAck(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.db")
 	db, s := writer(t, path)
 	defer db.Close()
-	if _, err := s.Fetch(context.Background(), "default", 0, 10); err != nil { // consumer exists
+	if _, err := readNow(s, context.Background(), "default", 0, 10); err != nil { // consumer exists
 		t.Fatal(err)
 	}
 	r := startWatch(t, path, "default", 150*time.Millisecond)
@@ -235,8 +235,8 @@ func TestWatchReannouncesStaleAndStopsAfterAck(t *testing.T) {
 	if got[0] != got[1] {
 		t.Fatalf("reminder differs from the notice: %+v", got)
 	}
-	b, _ := s.Fetch(context.Background(), "default", 0, 10)
-	if _, err := s.Fetch(context.Background(), "default", b.Cursor, 10); err != nil { // ack
+	b, _ := readNow(s, context.Background(), "default", 0, 10)
+	if _, err := readNow(s, context.Background(), "default", b.Cursor, 10); err != nil { // ack
 		t.Fatal(err)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -251,7 +251,7 @@ func TestWatchDoesNotReannounceWhatTheAgentReadAhead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a.db")
 	db, s := writer(t, path)
 	defer db.Close()
-	if _, err := s.Fetch(context.Background(), "default", 0, 10); err != nil {
+	if _, err := readNow(s, context.Background(), "default", 0, 10); err != nil {
 		t.Fatal(err)
 	}
 	r := startWatch(t, path, "default", time.Hour)
@@ -260,8 +260,8 @@ func TestWatchDoesNotReannounceWhatTheAgentReadAhead(t *testing.T) {
 	r.out.waitFor(t, 1)
 	add(t, s, watched, 2, 0)
 	// The agent reads and acks both before the watcher has looked again.
-	b, _ := s.Fetch(context.Background(), "default", 0, 10)
-	if _, err := s.Fetch(context.Background(), "default", b.Cursor, 10); err != nil {
+	b, _ := readNow(s, context.Background(), "default", 0, 10)
+	if _, err := readNow(s, context.Background(), "default", b.Cursor, 10); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(200 * time.Millisecond)
@@ -373,7 +373,7 @@ func TestWatchAnnouncesOnlyConsumerChats(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "w.db")
 	db, s := writer(t, path)
 	defer db.Close()
-	if _, _, err := s.SetFilter(context.Background(), "pos", &[]int64{watched}, ""); err != nil {
+	if _, _, err := s.SetFilter(context.Background(), "pos", FilterChange{Chats: &[]int64{watched}}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -411,14 +411,14 @@ func TestWatchSkipsOwnMessagesForIncomingConsumer(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "w.db")
 	db, s := writer(t, path)
 	defer db.Close()
-	if _, _, err := s.SetFilter(context.Background(), "bot", nil, DirectionIn); err != nil {
+	if _, _, err := s.SetFilter(context.Background(), "bot", FilterChange{Direction: DirectionIn}); err != nil {
 		t.Fatal(err)
 	}
 
 	r := startWatch(t, path, "bot", time.Hour)
 	time.Sleep(100 * time.Millisecond)
-	if _, err := s.Upsert(context.Background(), storage.KindChannel, 0,
-		tele.Message{ChatID: watched, ID: 1, Out: true}, int(time.Now().Unix())); err != nil {
+	if _, err := s.UpsertRecord(context.Background(), storage.KindChannel, 0,
+		Record{Message: tele.Message{ChatID: watched, ID: 1, Out: true}}, int(time.Now().Unix())); err != nil {
 		t.Fatal(err)
 	}
 	add(t, s, watched, 2, 0)
@@ -473,14 +473,16 @@ func addRecord(t *testing.T, s *Store, r Record) {
 
 func setWake(t *testing.T, s *Store, consumer, wake string) {
 	t.Helper()
-	if _, _, err := s.ChangeFilter(context.Background(), consumer, FilterChange{Wake: wake}); err != nil {
+	if _, _, err := s.SetFilter(context.Background(), consumer, FilterChange{Wake: wake}); err != nil {
 		t.Fatal(err)
 	}
 }
 
 // chatter is a group message between other people: it wakes no addressed
 // consumer.
-func chatter(id int) Record { return Record{Message: tele.Message{ChatID: watched, ID: id, FromID: 11}} }
+func chatter(id int) Record {
+	return Record{Message: tele.Message{ChatID: watched, ID: id, FromID: 11}}
+}
 
 // mention is a group message that mentions this account.
 func mention(id int) Record {
@@ -557,8 +559,8 @@ func TestWatchReannouncesOnlyWakingBatches(t *testing.T) {
 	if got[0] != got[1] || got[0].FirstID != 2 || got[0].Quiet != 1 {
 		t.Fatalf("reminder %+v, want the mention again", got)
 	}
-	b, _ := s.Fetch(context.Background(), "pos", 0, 10)
-	if _, err := s.Fetch(context.Background(), "pos", b.Cursor, 10); err != nil { // ack
+	b, _ := readNow(s, context.Background(), "pos", 0, 10)
+	if _, err := readNow(s, context.Background(), "pos", b.Cursor, 10); err != nil { // ack
 		t.Fatal(err)
 	}
 	addRecord(t, s, chatter(3)) // quiet and never acknowledged
