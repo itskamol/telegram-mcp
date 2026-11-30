@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -51,6 +52,14 @@ type Watcher struct {
 	// Stale re-announces messages the consumer has not acknowledged for
 	// this long, so an agent that died mid-batch is woken again.
 	Stale time.Duration
+	// Settle, when above zero, holds a burst back: after the first waking
+	// message the lines wait until no message of the consumer's read filter,
+	// waking or quiet, has arrived for Settle; each one restarts it, as in
+	// get_new_messages. MaxWait caps the hold from the first waking message,
+	// so a chat that never goes quiet still prints. See CheckSettle.
+	Settle, MaxWait time.Duration
+	// Clock times the settle; nil is SystemClock.
+	Clock Clock
 	Out   io.Writer
 	Log   *slog.Logger
 
@@ -66,6 +75,12 @@ var errReopen = errors.New("database file missing or replaced")
 // feed tables instead of failing; it returns an error only when Out can no
 // longer be written (the reader of the pipe is gone).
 func (w *Watcher) Run(ctx context.Context) error {
+	if err := CheckSettle(w.Settle, w.MaxWait); err != nil {
+		return err
+	}
+	if w.Clock == nil {
+		w.Clock = SystemClock
+	}
 	w.first, _ = os.Stat(w.Path)
 	for ctx.Err() == nil {
 		err := w.follow(ctx)
@@ -90,6 +105,30 @@ type cursor struct {
 	floor     int64 // seq the consumer started from; a stale reset never goes below it
 	committed int64 // consumer's acknowledged seq at the last check
 	since     time.Time
+
+	// A settle in progress: quiet fires once the chats were quiet for
+	// Settle, capped at MaxWait; both are nil when none is. top is the
+	// newest message of the read filter it has seen.
+	quiet, capped <-chan time.Time
+	top           int64
+}
+
+func (c *cursor) settling() bool { return c.quiet != nil }
+
+// CheckSettle refuses settle values watch cannot honour. A settle of 0
+// is no settle, whatever the max wait.
+func CheckSettle(settle, maxWait time.Duration) error {
+	switch {
+	case settle < 0:
+		return fmt.Errorf("--settle %v is negative: use 0 for no settle, or a duration such as 30s", settle)
+	case settle == 0:
+		return nil
+	case maxWait <= 0:
+		return fmt.Errorf("--max-wait %v must be above zero: it caps how long a settle holds a line back", maxWait)
+	case settle > maxWait:
+		return fmt.Errorf("--settle %v is longer than --max-wait %v: every line would come at --max-wait; lower --settle or raise --max-wait", settle, maxWait)
+	}
+	return nil
 }
 
 func (w *Watcher) follow(ctx context.Context) error {
@@ -125,7 +164,7 @@ func (w *Watcher) follow(ctx context.Context) error {
 		}
 		if v != seen {
 			seen = v
-			if err := w.announce(ctx, conn, &c); err != nil {
+			if err := w.changed(ctx, conn, &c); err != nil {
 				return err
 			}
 		}
@@ -136,6 +175,14 @@ func (w *Watcher) follow(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-tick.C:
+		case <-c.quiet:
+			if err := w.settled(ctx, conn, &c); err != nil {
+				return err
+			}
+		case <-c.capped:
+			if err := w.settled(ctx, conn, &c); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -163,15 +210,8 @@ func (w *Watcher) start(ctx context.Context, conn *sql.Conn, original bool) (cur
 // mark, then moves the mark. A counter below the mark means the buffer
 // was recreated: start again from the consumer's offset.
 func (w *Watcher) announce(ctx context.Context, conn *sql.Conn, c *cursor) error {
-	counter, err := w.counter(ctx, conn)
-	if err != nil {
+	if err := w.rewind(ctx, conn, c); err != nil {
 		return err
-	}
-	if counter < c.hw {
-		c.hw, c.floor = c.committed, 0
-		if c.hw > counter {
-			c.hw = 0
-		}
 	}
 	// The Consumer module's query, so a line means what get_new_messages
 	// would wake on. It returns with its rows closed: the lines are written
@@ -192,6 +232,54 @@ func (w *Watcher) announce(ctx context.Context, conn *sql.Conn, c *cursor) error
 	// still announces them.
 	c.hw = p.Top
 	return nil
+}
+
+// rewind starts again from the consumer's offset when the counter is below
+// the high-water mark: the buffer was recreated.
+func (w *Watcher) rewind(ctx context.Context, conn *sql.Conn, c *cursor) error {
+	counter, err := w.counter(ctx, conn)
+	if err != nil {
+		return err
+	}
+	if counter < c.hw {
+		c.hw, c.floor = c.committed, 0
+		if c.hw > counter {
+			c.hw = 0
+		}
+	}
+	return nil
+}
+
+// changed handles a commit by another process. Without a settle it
+// announces at once. With one, the first waking message after the mark
+// starts the settle and the max wait, and any newer message of the read
+// filter restarts the settle; the lines come from settled. The rule is the
+// one get_new_messages settles by (Consumers.settle).
+func (w *Watcher) changed(ctx context.Context, conn *sql.Conn, c *cursor) error {
+	if w.Settle <= 0 {
+		return w.announce(ctx, conn, c)
+	}
+	if err := w.rewind(ctx, conn, c); err != nil {
+		return err
+	}
+	p, err := pendingAfter(ctx, conn, w.Account, w.Consumer, c.hw)
+	if err != nil {
+		return err
+	}
+	switch {
+	case !c.settling() && len(p.Chats) > 0:
+		c.quiet, c.capped, c.top = w.Clock.After(w.Settle), w.Clock.After(w.MaxWait), p.Last
+	case c.settling() && p.Last > c.top:
+		c.quiet, c.top = w.Clock.After(w.Settle), p.Last
+	}
+	return nil
+}
+
+// settled ends a settle, quiet or capped, with the lines of everything
+// waking after the mark.
+func (w *Watcher) settled(ctx context.Context, conn *sql.Conn, c *cursor) error {
+	c.quiet, c.capped = nil, nil
+	return w.announce(ctx, conn, c)
 }
 
 // restale rolls the high-water mark back to the consumer's offset when
@@ -216,6 +304,11 @@ func (w *Watcher) restale(ctx context.Context, conn *sql.Conn, c *cursor) error 
 		c.committed, c.since = committed, time.Now() // progress: wait again
 	case time.Since(c.since) >= w.Stale:
 		c.hw, c.since = committed, time.Now()
+		if c.settling() {
+			// A new burst is settling: its line, now from the offset, will
+			// carry the reminder too, instead of a line in the middle of it.
+			return nil
+		}
 		return w.announce(ctx, conn, c)
 	}
 	return nil

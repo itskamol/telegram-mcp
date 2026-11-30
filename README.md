@@ -361,10 +361,37 @@ telegram-mcp watch --consumer default
   `get_new_messages(consumer, ack_cursor)` to read and acknowledge.
 - A filter change with `set_feed_filter` applies to a running `watch` at
   once; switching to `wake: "all"` announces quiet messages already pending.
+- **Settle**: `--settle 30s` wakes the agent once per burst instead of once
+  per message. After the first waking message, `watch` waits until no
+  message of the consumer's chats (its read filter), waking or quiet, has
+  arrived for 30s, then prints the burst's lines. The rule is the one of
+  `settle_seconds`: it starts at the first waking message, also one already
+  pending when `watch` starts, and every later message restarts it.
+  `--max-wait` (default `120s`) caps the hold from the first waking message,
+  so a chat that never goes quiet still prints by then. `watch` has no tool
+  time limit, so it can settle for longer than `get_new_messages` (20 to 60
+  seconds works well for group chats). The default `--settle 0` prints at
+  once, as before. A negative `--settle`, a `--max-wait` of 0 or less, a
+  `--settle` longer than `--max-wait`, or a value without a unit (`30`
+  instead of `30s`) is refused with an error.
+  The loop for a group then is:
+
+  ```text
+  telegram-mcp watch --consumer pos --settle 30s --max-wait 2m   # in a monitor
+  on each line: get_new_messages(consumer="pos", ack_cursor=<previous cursor>)
+                handle the batch, keep its cursor for the next call
+  ```
+
+  One `get_new_messages` per burst reads and acknowledges at once; it needs
+  no `wait_seconds` or `settle_seconds` of its own, as `watch` already
+  waited for the burst to end.
 - It never writes and never acknowledges; delivery guarantees stay with the
   consumer's server-side offset. Waking messages left unacknowledged for 5
   minutes are announced again in the same format, so an
   agent that died mid-batch is woken again; quiet messages alone never are.
+  The 5 minutes count from the printed line, not from a settle, and a
+  reminder is not settled again; one that falls due while a new burst
+  settles comes with that burst's line.
   Unacknowledged waking messages from before `watch` started are announced
   at once.
 - It reads databases written by an older server, without the chat filter,
