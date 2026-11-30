@@ -44,6 +44,10 @@ type Pending struct {
 	// Top is the highest seq of those waking messages, or the given seq if
 	// there are none.
 	Top int64
+	// Last is the highest seq of any message of the read filter after the
+	// acknowledged offset, waking or quiet, or 0 if there is none: a settle
+	// restarts whenever it grows.
+	Last int64
 }
 
 // consumerRow is a consumer's offset and filter as a database of any
@@ -155,7 +159,8 @@ func pendingAfter(ctx context.Context, q Querier, account, consumer string, afte
 			COALESCE(SUM(w AND fresh), 0),
 			COALESCE(SUM(w AND fresh AND edit_date > 0), 0),
 			COALESCE(SUM(NOT w), 0),
-			COALESCE(MAX(CASE WHEN w AND fresh THEN seq END), 0)
+			COALESCE(MAX(CASE WHEN w AND fresh THEN seq END), 0),
+			MAX(seq)
 		FROM (SELECT chat_id, message_id, edit_date, seq, (`+wake+`) AS w, seq > ? AS fresh
 			FROM feed_messages WHERE account = ? AND seq > ? AND `+read+`)
 		GROUP BY chat_id
@@ -169,10 +174,11 @@ func pendingAfter(ctx context.Context, q Querier, account, consumer string, afte
 	defer rows.Close()
 	for rows.Next() {
 		var c ChatPending
-		var top int64
-		if err := rows.Scan(&c.ChatID, &c.FirstID, &c.LastID, &c.Count, &c.Edits, &c.Quiet, &top); err != nil {
+		var top, last int64
+		if err := rows.Scan(&c.ChatID, &c.FirstID, &c.LastID, &c.Count, &c.Edits, &c.Quiet, &top, &last); err != nil {
 			return Pending{}, err
 		}
+		p.Last = max(p.Last, last)
 		if c.Count == 0 {
 			continue // quiet messages alone wake nobody
 		}
