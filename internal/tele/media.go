@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"os"
 
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/uploader"
@@ -224,9 +223,9 @@ func (s *Service) fetch(ctx context.Context, r Resolved, ids []int) (tg.Messages
 	return res, nil
 }
 
-// Upload is a local file to send.
+// Upload is a file to send: one from disk or content held in memory.
 type Upload struct {
-	File     *os.File
+	File     io.Reader
 	Size     int64
 	Name     string
 	MimeType string
