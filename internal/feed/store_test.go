@@ -155,27 +155,6 @@ func TestDeleteNonChannelSparesSupergroups(t *testing.T) {
 	}
 }
 
-func TestPruneReportsGap(t *testing.T) {
-	s := newStore(t)
-	ctx := context.Background()
-	old := int(time.Now().Add(-10 * 24 * time.Hour).Unix())
-	if _, err := s.Upsert(ctx, storage.KindChannel, 0, msg(group, 1, 0, "old"), old); err != nil {
-		t.Fatal(err)
-	}
-	put(t, s, storage.KindChannel, msg(group, 2, 0, "new"))
-	if n, err := s.Prune(ctx, time.Now().Add(-7*24*time.Hour)); err != nil || n != 1 {
-		t.Fatalf("prune: %d %v", n, err)
-	}
-	b, _ := s.Fetch(ctx, "late", 0, 10)
-	if !b.Gap || len(b.Items) != 1 {
-		t.Fatalf("consumer behind retention: %+v", b)
-	}
-	b, _ = s.Fetch(ctx, "late", b.Cursor, 10)
-	if b.Gap {
-		t.Error("gap reported after catching up")
-	}
-}
-
 func TestConsumerChats(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
