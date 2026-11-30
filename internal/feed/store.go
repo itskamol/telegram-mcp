@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS feed_consumers (
 	lost_through INTEGER NOT NULL DEFAULT 0,
 	wake      TEXT    NOT NULL DEFAULT 'all',
 	wake_from TEXT    NOT NULL DEFAULT '',
+	last_read INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (account, name)
 );
 CREATE TABLE IF NOT EXISTS feed_dead_letters (
@@ -130,6 +131,8 @@ type Store struct {
 	db      *storage.DB
 	account string
 	changed *Notifier
+	// now stamps a consumer's last read; tests replace it.
+	now func() time.Time
 }
 
 // Changed returns a channel that is closed at the next committed change.
@@ -177,6 +180,8 @@ var added = []struct{ table, column, ddl, fill string }{
 	// Existing consumers keep waking for every message.
 	{"feed_consumers", "wake", `ALTER TABLE feed_consumers ADD COLUMN wake TEXT NOT NULL DEFAULT 'all'`, ""},
 	{"feed_consumers", "wake_from", `ALTER TABLE feed_consumers ADD COLUMN wake_from TEXT NOT NULL DEFAULT ''`, ""},
+	// Unix seconds of the last fetch; consumers from before read as never.
+	{"feed_consumers", "last_read", `ALTER TABLE feed_consumers ADD COLUMN last_read INTEGER NOT NULL DEFAULT 0`, ""},
 }
 
 // NewStore creates the tables if needed and adds columns that older
@@ -190,7 +195,7 @@ func NewStore(ctx context.Context, db *storage.DB, account string) (*Store, erro
 			return nil, fmt.Errorf("feed schema: add %s.%s: %w", c.table, c.column, err)
 		}
 	}
-	return &Store{db: db, account: account, changed: NewNotifier()}, nil
+	return &Store{db: db, account: account, changed: NewNotifier(), now: time.Now}, nil
 }
 
 // addColumn adds and fills a column in one transaction, so a crash can
@@ -585,12 +590,68 @@ func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int
 // saveOffsets stores a consumer's offsets and loss, and commits tx.
 func (s *Store) saveOffsets(ctx context.Context, tx *sql.Tx, consumer string, committed, delivered, lost int64) error {
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO feed_consumers (account, name, committed, delivered, lost) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered, lost = excluded.lost`,
-		s.account, consumer, committed, delivered, lost); err != nil {
+		INSERT INTO feed_consumers (account, name, committed, delivered, lost, last_read) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered,
+			lost = excluded.lost, last_read = excluded.last_read`,
+		s.account, consumer, committed, delivered, lost, s.now().Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// Health is where a consumer stands, read without acknowledging or
+// fetching anything.
+type Health struct {
+	Filter
+	Cursor int64 `json:"cursor" jsonschema:"this consumer's acknowledged position; the filter applies to messages after it"`
+	// The counts are never left out, so none reads as 0.
+	Pending       int    `json:"pending" jsonschema:"messages waiting for the read filter: what get_new_messages without wait_seconds would return, over every batch"`
+	PendingWaking int    `json:"pending_waking" jsonschema:"how many of pending the wake filter lets end a wait"`
+	Lost          int64  `json:"lost" jsonschema:"messages this consumer would have read that expired before it acknowledged them; the next batch reports the same lost"`
+	LastRead      string `json:"last_read,omitempty" jsonschema:"when this consumer last called get_new_messages, local time with UTC offset; left out if never"`
+	DeadLetters   int    `json:"dead_letters" jsonschema:"messages of this account that could not be buffered, any chat"`
+}
+
+// health reads a consumer's health and whether it chose its chats. A
+// consumer without a row answers with the defaults and is not created.
+func (s *Store) health(ctx context.Context, consumer string) (Health, bool, error) {
+	tx, err := s.db.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return Health{}, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck // read only
+
+	var committed, lost, lostThrough, lastRead int64
+	var chosen bool
+	row := newFilterRow()
+	err = tx.QueryRowContext(ctx, `SELECT committed, lost, lost_through, last_read, chats_chosen, `+filterColumns+` FROM feed_consumers WHERE account = ? AND name = ?`,
+		s.account, consumer).Scan(append([]any{&committed, &lost, &lostThrough, &lastRead, &chosen}, row.dest()...)...)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Health{}, false, err
+	}
+	f, err := row.filter()
+	if err != nil {
+		return Health{}, false, err
+	}
+	h := Health{Filter: f, Cursor: committed}
+	if committed < lostThrough {
+		h.Lost = lost // as fetch: acknowledged past the loss, it is gone
+	}
+	if lastRead > 0 {
+		h.LastRead = time.Unix(lastRead, 0).Format(time.RFC3339)
+	}
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*), COALESCE(SUM(`+wakes+`), 0) FROM feed_messages
+		WHERE account = ? AND seq > ? AND `+inChats+` AND `+inDirection,
+		row.wake, row.wakeFrom, s.account, committed, row.chats, row.chats, row.direction, row.direction).
+		Scan(&h.Pending, &h.PendingWaking); err != nil {
+		return Health{}, false, err
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_dead_letters WHERE account = ?`, s.account).
+		Scan(&h.DeadLetters); err != nil {
+		return Health{}, false, err
+	}
+	return h, chosen, nil
 }
 
 // lostOf selects, for the feed_consumers row being updated, the rows
