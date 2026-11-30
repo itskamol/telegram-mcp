@@ -97,3 +97,37 @@ func TestStickerEmoji(t *testing.T) {
 		t.Errorf("got %q %q %v", m.Media, m.StickerEmoji, err)
 	}
 }
+
+// The users a message mentions need no state, so the shared conversion
+// lists them and the history tools show them too.
+func TestConvertListsMentionedUsers(t *testing.T) {
+	ctx := context.Background()
+	db, err := storage.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	s := &Service{Peers: storage.NewPeers(db, "default"), SelfID: 1}
+	// The emoji is two UTF-16 units, so offsets counted in runes would cut
+	// the username wrong.
+	text := "😀 @ali_dev, Bob: look"
+	msg := &tg.Message{ID: 9, PeerID: &tg.PeerChannel{ChannelID: 5}, Message: text,
+		Entities: []tg.MessageEntityClass{
+			&tg.MessageEntityMention{Offset: 3, Length: 8},
+			&tg.MessageEntityMentionName{Offset: 13, Length: 3, UserID: 77},
+			&tg.MessageEntityBold{Offset: 18, Length: 4},
+		}}
+	e := tg.Entities{Users: map[int64]*tg.User{77: {ID: 77, FirstName: "Bob", Username: "bob​_b"}}}
+	m, _, err := s.Convert(ctx, msg, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Mention{{Username: "ali_dev"}, {ID: 77, Username: "bob_b"}}
+	if len(m.Mentions) != len(want) || m.Mentions[0] != want[0] || m.Mentions[1] != want[1] {
+		t.Errorf("mentions = %+v, want %+v", m.Mentions, want)
+	}
+	plain := &tg.Message{ID: 10, PeerID: &tg.PeerChannel{ChannelID: 5}, Message: "no one"}
+	if m, _, _ := s.Convert(ctx, plain, tg.Entities{}); m.Mentions != nil {
+		t.Errorf("plain message mentions = %+v", m.Mentions)
+	}
+}

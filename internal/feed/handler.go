@@ -128,11 +128,11 @@ func (h *Handler) message(ctx context.Context, e tg.Entities, mc tg.MessageClass
 		return
 	}
 	h.write(ctx, chat, m.ID, func(ctx context.Context) (bool, error) {
-		x, ok, err := h.Service.Convert(ctx, m, e)
+		r, ok, err := h.ingest(ctx, m, kind, e)
 		if err != nil || !ok {
 			return false, err
 		}
-		return h.Store.Upsert(ctx, kind, x.TopicID, x, m.Date)
+		return h.Store.UpsertRecord(ctx, kind, r.TopicID, r, m.Date)
 	})
 }
 

@@ -159,6 +159,7 @@ tool to the next:
   says retrying will not help.
 - **Media**: `media` names the attachment kind. `link_preview` is only the
   preview of a link in the text, not a file; stickers carry `sticker_emoji`.
+  `mentions` lists the users the text mentions (`id` and/or `username`).
   Any file attachment (document, voice, audio, video, GIF, sticker) also
   carries `file` (`name`, `mime_type`, `size`, `duration_seconds`) in every
   message tool, the same values `get_media_info` reports; photos and text
@@ -237,6 +238,18 @@ chooses its chats with `set_feed_filter` (see Filters below).
   this server sends with `send_message` into another private chat can be
   missing: Telegram answers that call with the new id only, not the
   message. In Saved Messages they do arrive.
+- **Who a message is for**: every feed message carries `mentions_me`
+  (Telegram marks it as mentioning the account, or it names the account's
+  id or username) and `reply_to_me` (the replied-to message is the
+  account's own). `addressed_to` lists the mentioned users plus the author
+  of the replied-to message; in a private chat every incoming message
+  lists the account. A reply carries `reply` with the target's `id`,
+  `from_id`, `from_name`, `media` and the first 200 characters of its
+  `text`, photos and documents included. The target is looked up in the
+  buffer only: when it is not there, `reply` holds only its `id` and
+  `reply_to_me` is false. A message in a forum topic is not a reply unless
+  it replies inside the topic. Messages buffered by an older version read
+  as not addressed.
 - **Topic filters fail closed**: a message whose forum topic cannot be told
   is not buffered.
 - **No lost updates**: gotd's update state lives in the same SQLite database
