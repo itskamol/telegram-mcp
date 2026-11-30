@@ -210,7 +210,11 @@ chooses its chats with `set_feed_filter` (see Filters below).
 - **`seq` and `cursor`** are positions in the buffer, not message ids. One
   counter runs across all buffered chats, and an edit takes a new value, so
   a consumer sees gaps in `seq` all the time; only `gap: true` means messages
-  were lost (expired by retention before they were acknowledged).
+  were lost: retention dropped messages this consumer would have read (its
+  chats and direction) before it acknowledged them. `lost: n` says how many;
+  their ids are not kept. Both repeat until you ack that answer's `cursor`.
+  Expired messages of chats or directions a consumer does not read are no
+  loss for it, and a consumer created after a prune starts with none.
 - **Filters**: `set_feed_filter` sets what a consumer reads, and
   `get_new_messages` only reads and acknowledges. `chat_ids` narrows it to
   some of the watched chats (`[]` goes back to all of them); `direction` is
