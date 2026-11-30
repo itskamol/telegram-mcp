@@ -62,12 +62,18 @@ type Handler struct {
 
 	Retries int
 	Backoff time.Duration
+
+	// ReplyTimeout bounds the one fetch of a reply target outside the
+	// buffer, so an update is handled within it whatever Telegram does.
+	ReplyTimeout time.Duration
+	targets      replyTargets
 }
 
 // NewHandler fills in the defaults.
 func NewHandler(store *Store, scope Scope, log *slog.Logger) *Handler {
 	return &Handler{Store: store, Scope: scope, Log: log,
-		Fatal: make(chan error, 1), Retries: 5, Backoff: 200 * time.Millisecond}
+		Fatal: make(chan error, 1), Retries: 5, Backoff: 200 * time.Millisecond,
+		ReplyTimeout: replyFetchTimeout}
 }
 
 // Register wires the handler into a dispatcher.

@@ -16,6 +16,7 @@ import (
 	"github.com/itskamol/telegram-mcp-go/internal/feed"
 	"github.com/itskamol/telegram-mcp-go/internal/storage"
 	"github.com/itskamol/telegram-mcp-go/internal/tele"
+	"github.com/itskamol/telegram-mcp-go/internal/tele/teletest"
 )
 
 // These tests feed raw Telegram updates to the feed's update handler and
@@ -33,6 +34,8 @@ const (
 type feedRig struct {
 	cs *mcp.ClientSession
 	d  tg.UpdateDispatcher
+	h  *feed.Handler
+	tg *teletest.Telegram // answers the handler's own requests, such as a reply target
 }
 
 // newFeedRig builds a server with a feed; before, if given, prepares the
@@ -55,13 +58,17 @@ func newFeedRig(t *testing.T, before ...string) feedRig {
 	}
 	scope := feed.Scope{Chats: feed.Watch{groupMarked: nil, alice: nil}}
 	h := feed.NewHandler(store, scope, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	h.Service = &tele.Service{Peers: storage.NewPeers(db, "default"), SelfID: selfID,
+	fake := teletest.New(users[0].(*tg.User))
+	fake.AddUser(users[1].(*tg.User))
+	fake.AddUser(users[2].(*tg.User))
+	fake.AddChat(&tg.Channel{ID: groupPlain, Title: "Pos", Megagroup: true})
+	h.Service = &tele.Service{API: tg.NewClient(fake), Peers: storage.NewPeers(db, "default"), SelfID: selfID,
 		Me: tele.Me{Name: "Kamol", Username: selfName}}
 	h.Backoff = time.Millisecond
 	d := tg.NewUpdateDispatcher()
 	h.Register(d)
 	cs := connectFeed(t, Policy{MaxDelete: 20}, &Feed{Store: store, Consumers: feed.NewConsumers(store, scope, feed.SystemClock)})
-	return feedRig{cs: cs, d: d}
+	return feedRig{cs: cs, d: d, h: h, tg: fake}
 }
 
 var users = []tg.UserClass{

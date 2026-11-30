@@ -216,6 +216,23 @@ func (s *Service) Get(ctx context.Context, r Resolved, ids []int) ([]Message, er
 	return slices.DeleteFunc(msgs, func(m Message) bool { return m.ChatID != r.Marked || m.Service == "empty" }), nil
 }
 
+// GetCached fetches one message of a chat in the peer cache with a single
+// request; unlike Get through Resolve it never refreshes the dialogs, so
+// an uncached chat is an error, not a second request. found is false when
+// the message is gone or in another chat.
+func (s *Service) GetCached(ctx context.Context, chat int64, id int) (msg Message, found bool, err error) {
+	kind, plain := splitMarked(chat)
+	p, err := s.Peers.Get(ctx, kind, plain)
+	if err != nil {
+		return Message{}, false, err
+	}
+	msgs, err := s.Get(ctx, toResolved(p), []int{id})
+	if err != nil || len(msgs) == 0 {
+		return Message{}, false, err
+	}
+	return msgs[0], true, nil
+}
+
 // Send posts text, optionally as a reply and/or into a forum topic, and
 // returns the new message ID. randomID comes from RandomID; noPreview
 // sends a link in the text without its preview.
