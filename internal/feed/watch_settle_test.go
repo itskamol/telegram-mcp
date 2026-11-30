@@ -185,7 +185,7 @@ func TestWatchStaleIsNotConfusedBySettle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s.db")
 	db, s := writer(t, path)
 	defer db.Close()
-	if _, err := s.Fetch(context.Background(), "c", 0, 10); err != nil { // consumer exists
+	if _, err := readNow(s, context.Background(), "c", 0, 10); err != nil { // consumer exists
 		t.Fatal(err)
 	}
 	r, clock := startSettledWatch(t, path, "c", 150*time.Millisecond, 5*time.Second, 2*time.Minute)

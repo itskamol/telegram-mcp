@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/itskamol/telegram-mcp-go/internal/storage"
-	"github.com/itskamol/telegram-mcp-go/internal/tele"
 )
 
 const schema = `
@@ -101,8 +100,8 @@ type Filter struct {
 	WakeFrom  []int64 `json:"wake_from" jsonschema:"senders whose messages always end a wait"`
 }
 
-// FilterChange is a SetFilter call. A nil list or an empty string leaves
-// that part as it is.
+// FilterChange is a SetFilter call. A nil list or an empty string
+// leaves that part as it is.
 type FilterChange struct {
 	Chats     *[]int64 // empty means every buffered chat
 	Direction string
@@ -238,21 +237,17 @@ const inDirection = `(? = 'both' OR out = (? = 'out'))`
 const wakes = `(? = 'all' OR mentions_me = 1 OR reply_to_me = 1 OR (peer_kind = 'user' AND out = 0)
 	OR from_id IN (SELECT value FROM json_each(NULLIF(?, ''))))`
 
-// SetFilter changes what a consumer reads and returns the result with the
-// consumer's acknowledged offset. A nil chats or an empty direction leaves
-// that part as it is; an empty chats list means every buffered chat.
+// SetFilter changes what a consumer reads and what wakes it, and returns
+// the result with the consumer's acknowledged offset. A nil list or an
+// empty string leaves that part as it is; an empty chats list means every
+// buffered chat.
 //
 // A new filter applies after the acknowledged offset only: messages not
 // acknowledged yet are delivered under it, acknowledged ones never come
 // back, even if the filter skipped them. One offset serves every chat and
 // direction, so bringing those back would mean delivering everything
 // after them again.
-func (s *Store) SetFilter(ctx context.Context, consumer string, chats *[]int64, direction string) (Filter, int64, error) {
-	return s.ChangeFilter(ctx, consumer, FilterChange{Chats: chats, Direction: direction})
-}
-
-// ChangeFilter is SetFilter with the wake filter too.
-func (s *Store) ChangeFilter(ctx context.Context, consumer string, c FilterChange) (Filter, int64, error) {
+func (s *Store) SetFilter(ctx context.Context, consumer string, c FilterChange) (Filter, int64, error) {
 	if err := CheckDirection(c.Direction); err != nil {
 		return Filter{}, 0, err
 	}
@@ -376,11 +371,6 @@ func (r filterRow) filter() (Filter, error) {
 	return f, nil
 }
 
-// Upsert stores a message without feed context; see UpsertRecord.
-func (s *Store) Upsert(ctx context.Context, peerKind string, topicID int, m tele.Message, dateUnix int) (bool, error) {
-	return s.UpsertRecord(ctx, peerKind, topicID, Record{Message: m}, dateUnix)
-}
-
 // UpsertRecord stores a new message or a newer edit of one and reports
 // whether the buffer changed. Redelivery of the same version changes
 // nothing and takes no seq.
@@ -489,17 +479,12 @@ func (s *Store) delete(ctx context.Context, where string, arg any, ids []int) (b
 	return removed > 0, nil
 }
 
-// Fetch returns up to limit messages after the consumer's committed
-// offset. ack (the cursor of the previous answer, once processed) is
-// committed first; without it the same messages come again, so a session
-// that died mid-batch loses nothing (at-least-once).
-func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int) (Batch, error) {
-	return s.fetch(ctx, consumer, ack, limit, false)
-}
-
-// fetch is Fetch. With wakeOnly, a batch without a waking message comes
+// fetch acknowledges up to ack, then returns up to limit messages after
+// the consumer's committed offset. Without an ack the same messages come
+// again, so a session that died mid-batch loses nothing (at-least-once).
+// With emptyUnlessWaking, a batch without a waking message or a loss comes
 // back empty with its pending count, and delivers nothing.
-func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int, wakeOnly bool) (Batch, error) {
+func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int, emptyUnlessWaking bool) (Batch, error) {
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return Batch{}, err
@@ -528,7 +513,7 @@ func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int
 
 	b := Batch{Cursor: committed, Gap: lost > 0, Lost: lost, Filter: filter}
 	// A loss ends a wait like a waking message.
-	if wakeOnly && lost == 0 {
+	if emptyUnlessWaking && lost == 0 {
 		// Over everything pending, not one batch: quiet messages beyond
 		// the limit must not hide the one that wakes.
 		var waking bool

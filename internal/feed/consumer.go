@@ -185,8 +185,9 @@ func (c *Consumers) Health(ctx context.Context, consumer string) (Health, error)
 	return h, nil
 }
 
-// SetFilter changes what a consumer reads and what wakes it; see
-// Store.SetFilter. Chats must already be resolved and inside the scope.
+// SetFilter changes what a consumer reads and what wakes it, as
+// Store.SetFilter describes. Chats must already be resolved and inside the
+// scope.
 func (c *Consumers) SetFilter(ctx context.Context, consumer string, change FilterChange) (Filter, int64, error) {
-	return c.store.ChangeFilter(ctx, consumer, change)
+	return c.store.SetFilter(ctx, consumer, change)
 }
