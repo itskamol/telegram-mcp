@@ -161,6 +161,9 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"and the batch holds every pending message in order, quiet ones included as context. Each message says "+
 				"wakes=true or false. A wait that ends with no waking message returns no messages and pending=n, the "+
 				"number of quiet messages waiting, and the cursor stays where it was. "+
+				"settle_seconds (with wait_seconds only) gathers a burst: after the first waking message the call keeps "+
+				"collecting until no new message of the consumer's chats, waking or quiet, has arrived for that long, "+
+				"and still returns by the end of wait_seconds. "+
 				"Acknowledging does not mark anything read on Telegram (mark_chat_read does)."+untrusted, s.getNewMessages)
 		add(srv, "set_feed_filter", "Set Feed Filter", writeLocal,
 			"Choose what a get_new_messages consumer reads: chat_ids (some of the watched chats, [] for all) and direction "+
