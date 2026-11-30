@@ -210,7 +210,11 @@ chooses its chats with `set_feed_filter` (see Filters below).
 - **`seq` and `cursor`** are positions in the buffer, not message ids. One
   counter runs across all buffered chats, and an edit takes a new value, so
   a consumer sees gaps in `seq` all the time; only `gap: true` means messages
-  were lost (expired by retention before they were acknowledged).
+  were lost: retention dropped messages this consumer would have read (its
+  chats and direction) before it acknowledged them. `lost: n` says how many;
+  their ids are not kept. Both repeat until you ack that answer's `cursor`.
+  Expired messages of chats or directions a consumer does not read are no
+  loss for it, and a consumer created after a prune starts with none.
 - **Filters**: `set_feed_filter` sets what a consumer reads, and
   `get_new_messages` only reads and acknowledges. `chat_ids` narrows it to
   some of the watched chats (`[]` goes back to all of them); `direction` is
@@ -253,7 +257,13 @@ chooses its chats with `set_feed_filter` (see Filters below).
   release as a deprecated alias. A session still holding the old tool list
   gets an error naming the field; use `set_feed_filter(chat_ids=…)`.
 - **Edits** replace the buffered message and deliver it again, with the same
-  `id` and `edited: true`; **deletes** remove it. `out: true` marks the
+  `id` and `edited: true`, at a new position in the feed. When the
+  earlier version is still in the buffer, the edit also carries
+  `previous_text`: the text before the edit, cut to 500 characters and
+  sanitised like message text (no diff is computed). An edit of a message
+  the buffer never held, and every new message, has no `previous_text`.
+  The who-it-is-for fields below are worked out again for the edited text.
+  **Deletes** remove the message. `out: true` marks the
   account's own messages, except in Saved Messages (see above). A message
   this server sends with `send_message` into another private chat can be
   missing: Telegram answers that call with the new id only, not the

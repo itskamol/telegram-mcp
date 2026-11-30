@@ -65,6 +65,7 @@ type batchOut struct {
 	} `json:"messages"`
 	Cursor int64 `json:"cursor"`
 	Gap    bool  `json:"gap"`
+	Lost   int64 `json:"lost"`
 }
 
 type callResult struct {
@@ -229,5 +230,29 @@ func TestDeleteAndPruneDuringAWait(t *testing.T) {
 	}
 	if r.batch.Messages[0].Seq <= first.batch.Cursor {
 		t.Fatalf("seq %d not after cursor %d", r.batch.Messages[0].Seq, first.batch.Cursor)
+	}
+}
+
+// The agent learns how many messages it lost, and the loss clears once it
+// acks the answer that reported it.
+func TestGetNewMessagesReportsTheLostCount(t *testing.T) {
+	fd := waitFeed(t, newFakeClock())
+	cs := connectFeed(t, Policy{MaxDelete: 20}, fd)
+	ctx := context.Background()
+	if r := result(t, getNew(ctx, t, cs, map[string]any{"consumer": "c"})); r.err != nil {
+		t.Fatal(r.err)
+	}
+	storeMsg(t, fd, 1)
+	storeMsg(t, fd, 2)
+	if _, err := fd.Store.Prune(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	r := result(t, getNew(ctx, t, cs, map[string]any{"consumer": "c"}))
+	if r.err != nil || !r.batch.Gap || r.batch.Lost != 2 || len(r.batch.Messages) != 0 {
+		t.Fatalf("after the prune: %+v", r)
+	}
+	r = result(t, getNew(ctx, t, cs, map[string]any{"consumer": "c", "ack_cursor": r.batch.Cursor}))
+	if r.err != nil || r.batch.Gap || r.batch.Lost != 0 {
+		t.Fatalf("after the ack: %+v", r)
 	}
 }

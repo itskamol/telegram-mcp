@@ -42,6 +42,7 @@ CREATE INDEX IF NOT EXISTS feed_messages_seq ON feed_messages (account, seq);
 CREATE TABLE IF NOT EXISTS feed_counter (
 	account        TEXT PRIMARY KEY,
 	seq            INTEGER NOT NULL DEFAULT 0,
+	-- unused: losses are counted per consumer (feed_consumers.lost)
 	pruned_through INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS feed_consumers (
@@ -52,6 +53,8 @@ CREATE TABLE IF NOT EXISTS feed_consumers (
 	chat_ids  TEXT    NOT NULL DEFAULT '',
 	direction TEXT    NOT NULL DEFAULT 'both',
 	chats_chosen INTEGER NOT NULL DEFAULT 0,
+	lost         INTEGER NOT NULL DEFAULT 0,
+	lost_through INTEGER NOT NULL DEFAULT 0,
 	wake      TEXT    NOT NULL DEFAULT 'all',
 	wake_from TEXT    NOT NULL DEFAULT '',
 	PRIMARY KEY (account, name)
@@ -111,9 +114,11 @@ type Batch struct {
 	Items   []Item `json:"messages"`
 	Cursor  int64  `json:"cursor" jsonschema:"pass as ack_cursor once these messages are handled"`
 	HasMore bool   `json:"has_more"`
-	// Gap means messages this consumer had not acknowledged were pruned
-	// by retention before it read them.
-	Gap bool `json:"gap,omitempty"`
+	// Gap means messages this consumer would have read were pruned by
+	// retention before it acknowledged them; Lost says how many. Both
+	// repeat until an ack moves the cursor past the loss.
+	Gap  bool  `json:"gap,omitempty"`
+	Lost int64 `json:"lost,omitempty" jsonschema:"how many messages this consumer would have read expired before it acknowledged them"`
 	// Pending is set only when a wait ended with no waking message.
 	Pending int    `json:"pending,omitempty" jsonschema:"set when a wait ended with no message for the wake filter: how many quiet messages are waiting; call without wait_seconds to read them"`
 	Filter  Filter `json:"filter" jsonschema:"what this consumer reads, as set with set_feed_filter"`
@@ -159,6 +164,11 @@ var added = []struct{ table, column, ddl, fill string }{
 	// Consumers from before the column keep reading as they did.
 	{"feed_consumers", "chats_chosen", `ALTER TABLE feed_consumers ADD COLUMN chats_chosen INTEGER NOT NULL DEFAULT 0`,
 		`UPDATE feed_consumers SET chats_chosen = 1`},
+	// Losses are counted per consumer at prune time. Consumers from
+	// before start with none: the old account-wide mark could not tell a
+	// real loss from another chat's prune.
+	{"feed_consumers", "lost", `ALTER TABLE feed_consumers ADD COLUMN lost INTEGER NOT NULL DEFAULT 0`, ""},
+	{"feed_consumers", "lost_through", `ALTER TABLE feed_consumers ADD COLUMN lost_through INTEGER NOT NULL DEFAULT 0`, ""},
 	// What a wake filter queries. Rows buffered before read as false and
 	// are not backfilled.
 	{"feed_messages", "mentions_me", `ALTER TABLE feed_messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0`, ""},
@@ -491,10 +501,10 @@ func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	var committed, delivered, pruned int64
+	var committed, delivered, lost, lostThrough int64
 	row := newFilterRow()
-	err = tx.QueryRowContext(ctx, `SELECT committed, delivered, `+filterColumns+` FROM feed_consumers WHERE account = ? AND name = ?`,
-		s.account, consumer).Scan(append([]any{&committed, &delivered}, row.dest()...)...)
+	err = tx.QueryRowContext(ctx, `SELECT committed, delivered, lost, lost_through, `+filterColumns+` FROM feed_consumers WHERE account = ? AND name = ?`,
+		s.account, consumer).Scan(append([]any{&committed, &delivered, &lost, &lostThrough}, row.dest()...)...)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Batch{}, err
 	}
@@ -507,13 +517,13 @@ func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int
 		return Batch{}, ErrAckAhead
 	}
 	committed = max(committed, ack)
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(pruned_through), 0) FROM feed_counter WHERE account = ?`,
-		s.account).Scan(&pruned); err != nil {
-		return Batch{}, err
+	if committed >= lostThrough {
+		lost = 0 // acknowledged past the loss
 	}
 
-	b := Batch{Cursor: committed, Gap: committed < pruned, Filter: filter}
-	if wakeOnly {
+	b := Batch{Cursor: committed, Gap: lost > 0, Lost: lost, Filter: filter}
+	// A loss ends a wait like a waking message.
+	if wakeOnly && lost == 0 {
 		// Over everything pending, not one batch: quiet messages beyond
 		// the limit must not hide the one that wakes.
 		var waking bool
@@ -525,7 +535,7 @@ func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int
 		}
 		if !waking {
 			b.Items = []Item{}
-			return b, s.saveOffsets(ctx, tx, consumer, committed, delivered)
+			return b, s.saveOffsets(ctx, tx, consumer, committed, delivered, lost)
 		}
 		b.Pending = 0
 	}
@@ -560,48 +570,57 @@ func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int
 	if len(b.Items) > 0 {
 		b.Cursor = b.Items[len(b.Items)-1].Seq
 	}
+	if lost > 0 && !b.HasMore {
+		// Every row this consumer reads past committed is in this batch,
+		// so the cursor can step past the lost ones: acking it clears the
+		// loss even when nothing newer is buffered.
+		b.Cursor = max(b.Cursor, lostThrough)
+	}
 	if b.Items == nil {
 		b.Items = []Item{}
 	}
-	return b, s.saveOffsets(ctx, tx, consumer, committed, max(delivered, b.Cursor))
+	return b, s.saveOffsets(ctx, tx, consumer, committed, max(delivered, b.Cursor), lost)
 }
 
-// saveOffsets stores a consumer's offsets and commits tx.
-func (s *Store) saveOffsets(ctx context.Context, tx *sql.Tx, consumer string, committed, delivered int64) error {
+// saveOffsets stores a consumer's offsets and loss, and commits tx.
+func (s *Store) saveOffsets(ctx context.Context, tx *sql.Tx, consumer string, committed, delivered, lost int64) error {
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO feed_consumers (account, name, committed, delivered) VALUES (?, ?, ?, ?)
-		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered`,
-		s.account, consumer, committed, delivered); err != nil {
+		INSERT INTO feed_consumers (account, name, committed, delivered, lost) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered, lost = excluded.lost`,
+		s.account, consumer, committed, delivered, lost); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// Prune drops messages older than cutoff and remembers the highest seq it
-// dropped, so a consumer behind it is told about the gap.
+// lostOf selects, for the feed_consumers row being updated, the rows
+// about to be pruned that it would have read: past its cursor, in its
+// chats and direction. It takes the account and the cutoff.
+const lostOf = ` FROM feed_messages m WHERE m.account = ? AND m.date_unix < ?
+	AND m.seq > feed_consumers.committed
+	AND (feed_consumers.chat_ids = '' OR m.chat_id IN (SELECT value FROM json_each(feed_consumers.chat_ids)))
+	AND (feed_consumers.direction = 'both' OR m.out = (feed_consumers.direction = 'out'))`
+
+// Prune drops messages older than cutoff. First it counts, for each
+// consumer, the dropped rows it would have read and had not acknowledged,
+// so its next batches report the loss. The ids are not kept.
 func (s *Store) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-	var top sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM feed_messages WHERE account = ? AND date_unix < ?`,
-		s.account, cutoff.Unix()).Scan(&top); err != nil {
+	at := cutoff.Unix()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE feed_consumers SET
+			lost = lost + (SELECT COUNT(*)`+lostOf+`),
+			lost_through = MAX(lost_through, (SELECT COALESCE(MAX(m.seq), 0)`+lostOf+`))
+		WHERE account = ?`,
+		s.account, at, s.account, at, s.account); err != nil {
 		return 0, err
 	}
-	if !top.Valid {
-		return 0, nil
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM feed_messages WHERE account = ? AND date_unix < ?`, s.account, cutoff.Unix())
+	res, err := tx.ExecContext(ctx, `DELETE FROM feed_messages WHERE account = ? AND date_unix < ?`, s.account, at)
 	if err != nil {
-		return 0, err
-	}
-	if _, err := s.counter(ctx, tx); err != nil {
-		return 0, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE feed_counter SET pruned_through = MAX(pruned_through, ?) WHERE account = ?`,
-		top.Int64, s.account); err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()

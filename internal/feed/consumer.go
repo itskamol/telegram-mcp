@@ -62,11 +62,11 @@ type Request struct {
 
 // Next acknowledges up to r.Ack, then returns the consumer's next batch,
 // waiting as r asks. Without a wait the batch holds whatever is pending.
-// A wait ends once a message the wake filter lets through is pending; the
-// batch then holds every pending message in order, quiet ones included. A
-// wait that ends without one returns no messages, the count of quiet ones
-// as Pending, and the cursor where it was. A cancelled wait returns the
-// context's error.
+// A wait ends once a message the wake filter lets through is pending, or a
+// loss (Batch.Gap); the batch then holds every pending message in order,
+// quiet ones included. A wait that ends without either returns no
+// messages, the count of quiet ones as Pending, and the cursor where it
+// was. A cancelled wait returns the context's error.
 func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch, error) {
 	if err := c.mayRead(ctx, consumer); err != nil {
 		return Batch{}, err
@@ -83,7 +83,7 @@ func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch
 		// would not wake this wait.
 		changed := c.store.Changed()
 		b, err := c.store.fetch(ctx, consumer, r.Ack, limit, wait > 0)
-		if err != nil || len(b.Items) > 0 || wait == 0 {
+		if err != nil || len(b.Items) > 0 || b.Gap || wait == 0 {
 			return b, err
 		}
 		if timeout == nil {
