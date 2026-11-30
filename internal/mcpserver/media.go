@@ -234,6 +234,7 @@ type uploadSource struct {
 	size  int64
 	body  io.Reader
 	at    io.ReaderAt // the same bytes, for MIME sniffing
+	text  bool        // inline content: always a document, never a photo
 	audit audit.Entry // what the audit line says about the file
 	close func() error
 }
@@ -256,7 +257,7 @@ func inlineSource(content, fileName string) (uploadSource, error) {
 		return uploadSource{}, errors.New("file_name is required with content")
 	}
 	name := filepath.Base(strings.ReplaceAll(fileName, `\`, "/"))
-	if name == "." || name == ".." || name == "/" {
+	if name = strings.TrimSpace(name); name == "" || name == "." || name == ".." || name == "/" {
 		return uploadSource{}, fmt.Errorf("file_name %q has no name left once directories are dropped", fileName)
 	}
 	if len(content) > maxInlineContent {
@@ -267,7 +268,7 @@ func inlineSource(content, fileName string) (uploadSource, error) {
 	}
 	size := int64(len(content))
 	r := strings.NewReader(content)
-	return uploadSource{name: name, size: size, body: r, at: r, close: func() error { return nil },
+	return uploadSource{name: name, size: size, body: r, at: r, text: true, close: func() error { return nil },
 		audit: audit.Entry{FileName: name, Size: size}}, nil
 }
 
@@ -309,7 +310,7 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 	mimeType := sniffMIME(src.at, src.name)
 	up := tele.Upload{
 		File: src.body, Size: src.size, Name: src.name, MimeType: mimeType,
-		AsPhoto: !in.AsDocument && src.size <= maxPhotoSize &&
+		AsPhoto: !in.AsDocument && !src.text && src.size <= maxPhotoSize &&
 			(mimeType == "image/jpeg" || mimeType == "image/png" || mimeType == "image/webp"),
 	}
 	key := scopedKey("send_file", r.Marked, in.IdempotencyKey)

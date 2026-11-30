@@ -69,6 +69,13 @@ func TestSendFileInlineContent(t *testing.T) {
 	if err != nil || !res.IsError {
 		t.Errorf("message 3 exists after a retry: %v %v", res, err)
 	}
+
+	// Inline content is text, so an image name still sends a document.
+	callTool[toolSent](t, cs, "send_file", map[string]any{"chat": "me", "content": "not a picture", "file_name": "chart.png"})
+	media = teletest.Recorded[*tg.MessagesSendMediaRequest](fake)
+	if _, ok := media[len(media)-1].Media.(*tg.InputMediaUploadedDocument); !ok {
+		t.Errorf("chart.png sent as %T, want a document", media[len(media)-1].Media)
+	}
 }
 
 // auditFile returns the lines of the audit log at path written by tool.
@@ -120,6 +127,7 @@ func TestSendFileInlineGuards(t *testing.T) {
 		{map[string]any{"chat": "me", "content": "x"}, "file_name is required"},
 		{map[string]any{"chat": "me", "content": strings.Repeat("x", 1<<20+1), "file_name": "a.txt"}, "1 MB"},
 		{map[string]any{"chat": "me", "content": "x", "file_name": "/"}, "no name left"},
+		{map[string]any{"chat": "me", "content": "x", "file_name": "notes/  "}, "no name left"},
 		{map[string]any{"chat": "me", "content": "x", "file_name": "docs/.."}, "no name left"},
 		{map[string]any{"chat": "me", "content": "x", "file_name": `C:\tmp\..`}, "no name left"},
 	}
