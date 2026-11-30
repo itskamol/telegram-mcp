@@ -188,7 +188,7 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"wake chooses what ends a get_new_messages wait: all (default) or addressed (mentions_me, reply_to_me, or "+
 				"any incoming private-chat message; in Saved Messages that is every message). wake_from lists sender ids "+
 				"whose messages always wake. The wake filter never hides a message from a read, and a pending loss (gap, "+
-				"lost) ends a wait under any wake filter; telegram-mcp watch follows the wake filter too.", s.setFeedFilter)
+				"lost) ends a wait or a settle under any wake filter; telegram-mcp watch follows the wake filter too.", s.setFeedFilter)
 	}
 	if policy.ReadOnly {
 		return srv

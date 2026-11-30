@@ -76,20 +76,23 @@ type consumerRow struct {
 }
 
 // consumerSelects are the consumer columns of each schema version, newest
-// first. Only `telegram-mcp watch` meets an older one: the store migrates
-// its database when it opens it. Columns of feed_messages were always added
-// before the consumer column that uses them, so a consumer column proves
-// its message columns. A consumer from before chats_chosen counts as having
-// chosen, as the migration fills it in.
+// first, in the order the store's added list adds them. Only
+// `telegram-mcp watch` meets an older one: the store migrates its database
+// when it opens it. Columns of feed_messages were always added before the
+// consumer column that uses them, so a consumer column proves its message
+// columns. A consumer from before chats_chosen counts as having chosen, as
+// the migration fills it in.
 var consumerSelects = []struct {
 	columns            string
 	directed, wakeable bool
 }{
-	{`committed, delivered, lost, lost_through, chats_chosen, last_read, ` + filterColumns, true, true},
-	{`committed, ` + filterColumns, true, true},
-	{`committed, chat_ids, direction`, true, false},
-	{`committed, chat_ids`, false, false},
-	{`committed`, false, false},
+	{`committed, delivered, chat_ids, direction, chats_chosen, lost, lost_through, wake, wake_from, last_read`, true, true},
+	{`committed, delivered, chat_ids, direction, chats_chosen, lost, lost_through, wake, wake_from`, true, true},
+	{`committed, delivered, chat_ids, direction, chats_chosen, lost, lost_through`, true, false},
+	{`committed, delivered, chat_ids, direction, chats_chosen`, true, false},
+	{`committed, delivered, chat_ids, direction`, true, false},
+	{`committed, delivered, chat_ids`, false, false},
+	{`committed, delivered`, false, false},
 }
 
 // dest is where each consumer column scans to.

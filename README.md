@@ -346,7 +346,7 @@ telegram-mcp watch --consumer default
 {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1,"quiet":3}
 ```
 
-- `watch` asks the same query as `get_new_messages`, so a line always means
+- `watch` asks the same query as `get_new_messages`, so a chat line always means
   the next read holds a waking message. Only messages the consumer's read
   filter lets through count: its `chat_ids` (all watched chats if it has
   none) and `direction`, so a consumer set to `in` is not woken by the
@@ -366,8 +366,9 @@ telegram-mcp watch --consumer default
   acknowledged them, `watch` prints `{"lost":3}`, ahead of any chat line,
   whatever the wake filter: the next `get_new_messages` answers at once
   with `gap: true` and the same `lost`. The line comes once when a loss
-  appears or grows, and again only with a 5-minute reminder (below); after
-  an ack past the loss, a new loss prints again. A loss ends a settle at
+  appears or grows; the 5-minute reminder (below) does not repeat it, as
+  the batch it leads to reports the loss anyway. After an ack past the
+  loss, a new loss prints again. A loss ends a settle at
   once, as it ends a `settle_seconds` wait.
 - A filter change with `set_feed_filter` applies to a running `watch` at
   once; switching to `wake: "all"` announces quiet messages already pending.
@@ -398,16 +399,17 @@ telegram-mcp watch --consumer default
 - It never writes and never acknowledges; delivery guarantees stay with the
   consumer's server-side offset. Waking messages left unacknowledged for 5
   minutes are announced again in the same format, so an
-  agent that died mid-batch is woken again, a pending loss line with them;
-  quiet messages alone, or a loss alone, never are.
+  agent that died mid-batch is woken again; quiet messages alone, or a
+  loss line, never are.
   The 5 minutes count from the printed line, not from a settle, and a
   reminder is not settled again; one that falls due while a new burst
   settles comes with that burst's line.
   Unacknowledged waking messages from before `watch` started are announced
   at once.
 - It reads databases written by an older server, without the chat filter,
-  direction or wake columns: what is missing reads as the default (every
-  chat, both directions, every message wakes).
+  direction, chats-chosen, loss or wake columns: what is missing reads as
+  the default (every chat, both directions, chats chosen, no loss, every
+  message wakes), and what exists is read.
 - It reads the database read-only next to the running server, without the
   profile lock, and holds no read transaction between checks, so the
   server's WAL checkpoints are never blocked. It checks `PRAGMA

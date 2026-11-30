@@ -110,25 +110,32 @@ func TestWatchLossEndsASettle(t *testing.T) {
 	}
 }
 
+// startWatchAll runs a watcher for a server with watch_all on.
+func startWatchAll(t *testing.T, path, consumer string) *lines {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	out := &lines{}
+	w := &Watcher{Path: path, Account: "default", Consumer: consumer, Every: 20 * time.Millisecond,
+		Stale: time.Hour, WatchAll: true, Out: out, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	done := make(chan error, 1)
+	go func() { done <- w.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	return out
+}
+
 // Under watch_all, watch tells a consumer that has not chosen its chats
 // nothing, not even a loss, as get_new_messages refuses it; once it
 // chooses, it hears.
 func TestWatchAllIsSilentUntilChatsAreChosen(t *testing.T) {
+	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "w.db")
 	db, s := writer(t, path)
 	defer db.Close()
-	ctx, cancel := context.WithCancel(context.Background())
 	// The consumer exists, so it has a loss to hide, but chose no chats.
 	if _, _, err := s.SetFilter(ctx, "c", FilterChange{Direction: DirectionBoth}); err != nil {
 		t.Fatal(err)
 	}
-	defer cancel()
-	out := &lines{}
-	w := &Watcher{Path: path, Account: "default", Consumer: "c", Every: 20 * time.Millisecond,
-		Stale: time.Hour, WatchAll: true, Out: out, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	done := make(chan error, 1)
-	go func() { done <- w.Run(ctx) }()
-	defer func() { cancel(); <-done }()
+	out := startWatchAll(t, path, "c")
 	time.Sleep(100 * time.Millisecond)
 
 	addRecord(t, s, chatter(1))
@@ -142,4 +149,29 @@ func TestWatchAllIsSilentUntilChatsAreChosen(t *testing.T) {
 	if got := out.waitForRaw(t, 2); got[0] != `{"lost":1}` || !strings.Contains(got[1], `"first_id":1`) {
 		t.Fatalf("lines %q, want the loss and the message once chats are chosen", got)
 	}
+}
+
+// A database of a server older than the wake filter and last_read still
+// has chats_chosen and the loss columns: watch reads them, so watch_all
+// keeps an unchosen consumer silent and a chosen one hears of its loss.
+func TestWatchReadsChoiceAndLossOnAnOlderDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	add(t, s, watched, 5, 0) // unacknowledged backlog
+	if _, err := db.SQL.Exec(`ALTER TABLE feed_consumers DROP COLUMN last_read;
+		ALTER TABLE feed_consumers DROP COLUMN wake;
+		ALTER TABLE feed_consumers DROP COLUMN wake_from;
+		ALTER TABLE feed_messages DROP COLUMN mentions_me;
+		ALTER TABLE feed_messages DROP COLUMN reply_to_me;
+		ALTER TABLE feed_messages DROP COLUMN from_id;
+		INSERT INTO feed_consumers (account, name, committed, delivered, chats_chosen, lost, lost_through)
+		VALUES ('default', 'unchosen', 0, 0, 0, 2, 9), ('default', 'chosen', 0, 0, 1, 2, 9)`); err != nil {
+		t.Fatal(err)
+	}
+	unchosen, chosen := startWatchAll(t, path, "unchosen"), startWatchAll(t, path, "chosen")
+	if got := chosen.waitForRaw(t, 2); got[0] != `{"lost":2}` || !strings.Contains(got[1], `"first_id":5`) {
+		t.Fatalf("chosen consumer: lines %q, want its loss and the backlog", got)
+	}
+	noMoreRaw(t, unchosen, 0)
 }

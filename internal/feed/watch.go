@@ -38,8 +38,8 @@ type Notice struct {
 // LossNotice is the line `telegram-mcp watch` prints when messages the
 // consumer would have read expired before it acknowledged them: the next
 // get_new_messages answers at once with gap and the same lost. It comes
-// when a loss appears or grows, ahead of any chat line, and is not
-// repeated on its own until the consumer acknowledges past it.
+// when a loss appears or grows, ahead of any chat line. The stale reminder
+// does not repeat it: the batch the reminder leads to reports it anyway.
 type LossNotice struct {
 	Lost int64 `json:"lost"`
 }
@@ -330,7 +330,7 @@ func (w *Watcher) restale(ctx context.Context, conn *sql.Conn, c *cursor) error 
 	case committed != c.committed:
 		c.committed, c.since = committed, time.Now() // progress: wait again
 	case time.Since(c.since) >= w.Stale:
-		c.hw, c.since, c.lost = committed, time.Now(), 0 // the reminder repeats a loss too
+		c.hw, c.since = committed, time.Now()
 		if c.settling() {
 			// A new burst is settling: its line, now from the offset, will
 			// carry the reminder too, instead of a line in the middle of it.
