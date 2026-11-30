@@ -54,13 +54,13 @@ func newFeedRig(t *testing.T, before ...string) feedRig {
 		t.Fatal(err)
 	}
 	scope := feed.Scope{Chats: feed.Watch{groupMarked: nil, alice: nil}}
-	h := feed.NewHandler(store, feed.NewNotifier(), scope, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := feed.NewHandler(store, scope, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	h.Service = &tele.Service{Peers: storage.NewPeers(db, "default"), SelfID: selfID,
 		Me: tele.Me{Name: "Kamol", Username: selfName}}
 	h.Backoff = time.Millisecond
 	d := tg.NewUpdateDispatcher()
 	h.Register(d)
-	cs := connectFeed(t, Policy{MaxDelete: 20}, &Feed{Store: store, Notify: h.Notify, Scope: scope})
+	cs := connectFeed(t, Policy{MaxDelete: 20}, &Feed{Store: store, Consumers: feed.NewConsumers(store, scope, feed.SystemClock)})
 	return feedRig{cs: cs, d: d}
 }
 

@@ -37,7 +37,7 @@ func newFixture(t *testing.T, watch Watch) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewHandler(store, NewNotifier(), Scope{Chats: watch}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := NewHandler(store, Scope{Chats: watch}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	h.Service = &tele.Service{Peers: storage.NewPeers(db, "default"), SelfID: 1}
 	h.Backoff = time.Millisecond
 	return fixture{db, store, h}
@@ -102,14 +102,14 @@ func TestWholeChatWatchKeepsTopics(t *testing.T) {
 
 func TestPublishOnlyOnChange(t *testing.T) {
 	f := newFixture(t, Watch{group: nil})
-	ready := f.h.Notify.Ready()
+	ready := f.store.Changed()
 	f.h.message(context.Background(), tg.Entities{}, channelMsg(1, nil, "a"))
 	select {
 	case <-ready:
 	default:
 		t.Fatal("new message did not wake waiters")
 	}
-	ready = f.h.Notify.Ready()
+	ready = f.store.Changed()
 	f.h.message(context.Background(), tg.Entities{}, channelMsg(1, nil, "a")) // redelivery
 	select {
 	case <-ready:

@@ -14,13 +14,9 @@ import (
 
 // Feed gives get_new_messages its buffer; nil when no chat is watched.
 type Feed struct {
-	Store  *feed.Store
-	Notify *feed.Notifier
-	Scope  feed.Scope // what config.toml lets the server buffer
+	Store     *feed.Store     // delete_messages drops what it deleted
+	Consumers *feed.Consumers // the readers of Store
 }
-
-// maxWait stays below ToolTimeout so a long poll ends with an answer.
-const maxWait = 45 * time.Second
 
 var consumerRe = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
@@ -47,40 +43,12 @@ func (s *Server) getNewMessages(ctx context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, feed.Batch{}, err
 	}
-	if s.feed.Scope.All {
-		// Refuse before any message reaches the agent: a warning that came
-		// with the messages would come after every chat was already read.
-		chosen, err := s.feed.Store.ChatsChosen(ctx, consumer)
-		if err != nil {
-			return nil, feed.Batch{}, err
-		}
-		if !chosen {
-			return nil, feed.Batch{}, fmt.Errorf("watch_all is on, so consumer %q would read every chat of this account; "+
-				"choose its chats first with set_feed_filter(consumer=%q, chat_ids=[...]), or chat_ids=[] to read every chat on purpose",
-				consumer, consumer)
-		}
-	}
-	limit := clamp(in.Limit, 50, 100)
-	wait := min(time.Duration(max(in.WaitSeconds, 0))*time.Second, maxWait)
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-
-	for {
-		// Take Ready before reading, or a message stored in between would
-		// not wake this wait.
-		ready := s.feed.Notify.Ready()
-		b, err := s.feed.Store.Fetch(ctx, consumer, in.AckCursor, limit)
-		if err != nil || len(b.Items) > 0 || wait == 0 {
-			return nil, b, err
-		}
-		select {
-		case <-ready:
-		case <-timer.C:
-			return nil, b, nil
-		case <-ctx.Done():
-			return nil, feed.Batch{}, ctx.Err()
-		}
-	}
+	b, err := s.feed.Consumers.Next(ctx, consumer, feed.Request{
+		Ack:   in.AckCursor,
+		Limit: in.Limit,
+		Wait:  time.Duration(in.WaitSeconds) * time.Second,
+	})
+	return nil, b, err
 }
 
 type feedFilterIn struct {
@@ -123,7 +91,7 @@ func (s *Server) setFilter(ctx context.Context, consumer string, refs *[]ChatRef
 		}
 		chats = &ids
 	}
-	return s.feed.Store.SetFilter(ctx, consumer, chats, direction)
+	return s.feed.Consumers.SetFilter(ctx, consumer, chats, direction)
 }
 
 // feedChats resolves a chat filter. It can only narrow what the user set
@@ -136,7 +104,7 @@ func (s *Server) feedChats(ctx context.Context, refs []ChatRef) ([]int64, error)
 		if err != nil {
 			return nil, err
 		}
-		if !s.feed.Scope.Has(r.Marked) {
+		if !s.feed.Consumers.Scope().Has(r.Marked) {
 			return nil, fmt.Errorf("chat %d is not watched; ask the user to add it to watch_chat_ids in config.toml", r.Marked)
 		}
 		chats = append(chats, r.Marked)
