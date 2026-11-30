@@ -61,8 +61,12 @@ type Request struct {
 }
 
 // Next acknowledges up to r.Ack, then returns the consumer's next batch,
-// waiting as r asks. A wait that ends with nothing returns an empty batch;
-// a cancelled one returns the context's error.
+// waiting as r asks. Without a wait the batch holds whatever is pending.
+// A wait ends once a message the wake filter lets through is pending; the
+// batch then holds every pending message in order, quiet ones included. A
+// wait that ends without one returns no messages, the count of quiet ones
+// as Pending, and the cursor where it was. A cancelled wait returns the
+// context's error.
 func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch, error) {
 	if err := c.mayRead(ctx, consumer); err != nil {
 		return Batch{}, err
@@ -78,7 +82,7 @@ func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch
 		// Take the signal before reading, or a message stored in between
 		// would not wake this wait.
 		changed := c.store.Changed()
-		b, err := c.store.Fetch(ctx, consumer, r.Ack, limit)
+		b, err := c.store.fetch(ctx, consumer, r.Ack, limit, wait > 0)
 		if err != nil || len(b.Items) > 0 || wait == 0 {
 			return b, err
 		}
@@ -88,7 +92,9 @@ func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch
 		select {
 		case <-changed:
 		case <-timeout:
-			return b, nil
+			// Read once more: a quiet message stored during the wait counts
+			// in pending, and one that wakes is returned.
+			return c.store.fetch(ctx, consumer, r.Ack, limit, true)
 		case <-ctx.Done():
 			return Batch{}, ctx.Err()
 		}

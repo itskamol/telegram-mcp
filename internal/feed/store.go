@@ -68,6 +68,8 @@ CREATE TABLE IF NOT EXISTS feed_dead_letters (
 // Item is one buffered message as get_new_messages returns it.
 type Item struct {
 	Seq int64 `json:"seq" jsonschema:"position in the buffer, one counter across all chats and edits; not a message id"`
+	// Wakes is never left out, so a quiet message reads as false.
+	Wakes bool `json:"wakes" jsonschema:"the consumer's wake filter lets this message end a wait; false marks context that came along"`
 	Record
 }
 
@@ -111,8 +113,10 @@ type Batch struct {
 	HasMore bool   `json:"has_more"`
 	// Gap means messages this consumer had not acknowledged were pruned
 	// by retention before it read them.
-	Gap    bool   `json:"gap,omitempty"`
-	Filter Filter `json:"filter" jsonschema:"what this consumer reads, as set with set_feed_filter"`
+	Gap bool `json:"gap,omitempty"`
+	// Pending is set only when a wait ended with no waking message.
+	Pending int    `json:"pending,omitempty" jsonschema:"set when a wait ended with no message for the wake filter: how many quiet messages are waiting; call without wait_seconds to read them"`
+	Filter  Filter `json:"filter" jsonschema:"what this consumer reads, as set with set_feed_filter"`
 }
 
 // Store is the per-account buffer. Every mutation that changes it wakes
@@ -211,6 +215,13 @@ const inChats = `(? = '' OR chat_id IN (SELECT value FROM json_each(?)))`
 // inDirection is the SQL condition for a consumer's direction. It takes
 // the direction twice.
 const inDirection = `(? = 'both' OR out = (? = 'out'))`
+
+// wakes is the SQL condition for a consumer's wake filter: every message,
+// or one that mentions or replies to this account, an incoming message of
+// a private chat, or one from a listed sender. It takes the wake filter and
+// the sender list.
+const wakes = `(? = 'all' OR mentions_me = 1 OR reply_to_me = 1 OR (peer_kind = 'user' AND out = 0)
+	OR from_id IN (SELECT value FROM json_each(NULLIF(?, ''))))`
 
 // SetFilter changes what a consumer reads and returns the result with the
 // consumer's acknowledged offset. A nil chats or an empty direction leaves
@@ -468,6 +479,12 @@ func (s *Store) delete(ctx context.Context, where string, arg any, ids []int) (b
 // committed first; without it the same messages come again, so a session
 // that died mid-batch loses nothing (at-least-once).
 func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int) (Batch, error) {
+	return s.fetch(ctx, consumer, ack, limit, false)
+}
+
+// fetch is Fetch. With wakeOnly, a batch without a waking message comes
+// back empty with its pending count, and delivers nothing.
+func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int, wakeOnly bool) (Batch, error) {
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return Batch{}, err
@@ -495,18 +512,35 @@ func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int
 		return Batch{}, err
 	}
 
+	b := Batch{Cursor: committed, Gap: committed < pruned, Filter: filter}
+	if wakeOnly {
+		// Over everything pending, not one batch: quiet messages beyond
+		// the limit must not hide the one that wakes.
+		var waking bool
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*), COALESCE(MAX(`+wakes+`), 0) FROM feed_messages
+			WHERE account = ? AND seq > ? AND `+inChats+` AND `+inDirection,
+			row.wake, row.wakeFrom, s.account, committed, chats, chats, direction, direction).Scan(&b.Pending, &waking); err != nil {
+			return Batch{}, err
+		}
+		if !waking {
+			b.Items = []Item{}
+			return b, s.saveOffsets(ctx, tx, consumer, committed, delivered)
+		}
+		b.Pending = 0
+	}
+
 	rows, err := tx.QueryContext(ctx, `
-		SELECT seq, body FROM feed_messages WHERE account = ? AND seq > ? AND `+inChats+` AND `+inDirection+`
+		SELECT seq, `+wakes+`, body FROM feed_messages WHERE account = ? AND seq > ? AND `+inChats+` AND `+inDirection+`
 		ORDER BY seq LIMIT ?`,
-		s.account, committed, chats, chats, direction, direction, limit+1)
+		row.wake, row.wakeFrom, s.account, committed, chats, chats, direction, direction, limit+1)
 	if err != nil {
 		return Batch{}, err
 	}
-	b := Batch{Cursor: committed, Gap: committed < pruned, Filter: filter}
 	for rows.Next() {
 		var it Item
 		var body string
-		if err := rows.Scan(&it.Seq, &body); err != nil {
+		if err := rows.Scan(&it.Seq, &it.Wakes, &body); err != nil {
 			rows.Close()
 			return Batch{}, err
 		}
@@ -526,16 +560,21 @@ func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int
 	if len(b.Items) > 0 {
 		b.Cursor = b.Items[len(b.Items)-1].Seq
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO feed_consumers (account, name, committed, delivered) VALUES (?, ?, ?, ?)
-		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered`,
-		s.account, consumer, committed, max(delivered, b.Cursor)); err != nil {
-		return Batch{}, err
-	}
 	if b.Items == nil {
 		b.Items = []Item{}
 	}
-	return b, tx.Commit()
+	return b, s.saveOffsets(ctx, tx, consumer, committed, max(delivered, b.Cursor))
+}
+
+// saveOffsets stores a consumer's offsets and commits tx.
+func (s *Store) saveOffsets(ctx context.Context, tx *sql.Tx, consumer string, committed, delivered int64) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO feed_consumers (account, name, committed, delivered) VALUES (?, ?, ?, ?)
+		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered`,
+		s.account, consumer, committed, delivered); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Prune drops messages older than cutoff and remembers the highest seq it
