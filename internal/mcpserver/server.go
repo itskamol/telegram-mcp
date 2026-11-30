@@ -46,7 +46,7 @@ type Policy struct {
 	ReadOnly       bool
 	AllowedChatIDs []int64 // empty means every chat
 	MaxDelete      int
-	AllowedRoots   []string // download_media writes and send_file reads only here
+	AllowedRoots   []string // download_media writes and send_file reads only here (inline content reads no disk)
 	MaxDownload    int64    // bytes per download_media file
 	MaxUpload      int64    // bytes per send_file file
 }
@@ -185,7 +185,9 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 			"parse_mode: "+parseModeDesc+". Pass idempotency_key so a retry after a timeout cannot send twice.", s.sendMessage)
 	add(srv, "send_file", "Send File", writeAdd,
 		"Send a local file as a photo or document, with an optional caption. Only files inside "+roots+
-			" can be sent (a relative path is inside the first); hidden files are refused.", s.sendFile)
+			" can be sent (a relative path is inside the first); hidden files are refused. To send text you hold "+
+			"(a report, a CSV) as a file, pass content and file_name instead of path: UTF-8 only, at most 1 MB, "+
+			"and file_name loses any directories. Pass idempotency_key so a retry cannot send twice.", s.sendFile)
 	add(srv, "forward_messages", "Forward Messages", writeAdd,
 		"Forward messages (ids from list_messages of from_chat) to another chat, or into one of its forum topics with topic_id.", s.forwardMessages)
 	add(srv, "edit_message", "Edit Message", writeChange,
@@ -540,11 +542,16 @@ func (s *Server) sendMessage(ctx context.Context, _ *mcp.CallToolRequest, in sen
 
 // sent audits a send and turns a duplicate idempotency key into success.
 func (s *Server) sent(tool string, chatID int64, id, replyTo int, path string, err error) (*mcp.CallToolResult, sentOut, error) {
-	out := sentOut{ChatID: chatID, MessageID: id}
+	return s.sentEntry(audit.Entry{Tool: tool, ChatID: chatID, Path: path}, id, replyTo, err)
+}
+
+// sentEntry is sent with more of the audit line filled in by the caller.
+func (s *Server) sentEntry(e audit.Entry, id, replyTo int, err error) (*mcp.CallToolResult, sentOut, error) {
+	out := sentOut{ChatID: e.ChatID, MessageID: id}
 	if tele.IsDuplicate(err) {
 		out.AlreadySent, err = true, nil
 	}
-	e := audit.Entry{Tool: tool, ChatID: chatID, IDs: nonZero(id), Path: path}
+	e.IDs = nonZero(id)
 	if replyTo != 0 {
 		e.IDs = append([]int{replyTo}, e.IDs...)
 	}
