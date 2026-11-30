@@ -68,6 +68,23 @@ func TestSetFeedFilterStoresTheWakeFilter(t *testing.T) {
 	}
 }
 
+// An agent learns the wake filter from the tool list alone.
+func TestFeedToolsDescribeTheWakeFilter(t *testing.T) {
+	tools := toolNames(t, connectFeed(t, Policy{MaxDelete: 20}, newFeed(t)))
+	get := tools["get_new_messages"].Description
+	for _, w := range []string{"wake filter", "pending", "wakes"} {
+		if !strings.Contains(get, w) {
+			t.Errorf("get_new_messages does not mention %q", w)
+		}
+	}
+	set := tools["set_feed_filter"].Description
+	for _, w := range []string{"wake", "addressed", "wake_from", "never hides"} {
+		if !strings.Contains(set, w) {
+			t.Errorf("set_feed_filter does not mention %q", w)
+		}
+	}
+}
+
 // groupMsg buffers a message of a group chat between other people; the
 // record says whether it is for this account.
 func groupMsg(t *testing.T, fd *Feed, id int, from int64, r feed.Record) {

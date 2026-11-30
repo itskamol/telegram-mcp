@@ -226,6 +226,26 @@ chooses its chats with `set_feed_filter` (see Filters below).
   `get_new_messages` answer shows it under `filter`. A field left out keeps
   its value. Filters only narrow: an agent cannot add a chat that
   `config.toml` does not watch.
+- **Wake filter**: `set_feed_filter` also sets what ends a wait. `wake` is
+  `all` (the default: every message the read filter lets through) or
+  `addressed`: the message mentions the account (`mentions_me`), replies to
+  one of its messages (`reply_to_me`), or is an incoming private-chat
+  message. Telegram marks nothing in Saved Messages as `out`, so there every
+  message wakes. `wake_from` lists sender ids (`from_id`) whose messages
+  always wake; `[]` clears it. Both are saved with the consumer, e.g.
+  `set_feed_filter(consumer="pos", wake="addressed", wake_from=[123456])`.
+  The wake filter never hides a message from a read:
+  - without `wait_seconds`, `get_new_messages` returns everything pending;
+  - with it, the call returns once a waking message is pending, and the
+    batch holds every pending message in order, the quiet ones before it
+    included as context;
+  - a wait that ends with no waking message returns no messages and
+    `pending: n`, the number of quiet messages waiting, and the cursor does
+    not move;
+  - every message carries `wakes: true|false`.
+
+  Acknowledging a batch moves the cursor past its quiet messages too.
+  `telegram-mcp watch` does not follow the wake filter yet.
 - **A filter change applies after the acknowledged cursor.** One cursor
   serves all chats and both directions, so messages the old filter skipped
   before it never come back; `list_messages` still has them.
