@@ -188,6 +188,15 @@ func TestFeedSaysWhetherItMentionsMe(t *testing.T) {
 	}
 }
 
+func TestFeedDescriptionNamesTheAddressFields(t *testing.T) {
+	d := toolNames(t, newFeedRig(t).cs)["get_new_messages"].Description
+	for _, f := range []string{"mentions_me", "reply_to_me", "addressed_to", "reply"} {
+		if !strings.Contains(d, f) {
+			t.Errorf("get_new_messages description does not name %s", f)
+		}
+	}
+}
+
 func replyTo(m *tg.Message, target int) *tg.Message {
 	m.ReplyTo = &tg.MessageReplyHeader{ReplyToMsgID: target}
 	return m
