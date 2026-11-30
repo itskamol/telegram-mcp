@@ -656,15 +656,11 @@ func (s *Server) forgetDeleted(ctx context.Context, r tele.Resolved, ids []int) 
 	if s.feed == nil {
 		return nil
 	}
-	var changed bool
-	var err error
+	var err error // the store wakes waiters on a change
 	if r.Kind == storage.KindChannel {
-		changed, err = s.feed.Store.DeleteChannel(ctx, r.Marked, ids)
+		_, err = s.feed.Store.DeleteChannel(ctx, r.Marked, ids)
 	} else {
-		changed, err = s.feed.Store.DeleteNonChannel(ctx, ids)
-	}
-	if changed {
-		s.feed.Notify.Publish()
+		_, err = s.feed.Store.DeleteNonChannel(ctx, ids)
 	}
 	return err
 }

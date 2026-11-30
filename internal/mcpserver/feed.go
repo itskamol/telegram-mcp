@@ -14,9 +14,8 @@ import (
 
 // Feed gives get_new_messages its buffer; nil when no chat is watched.
 type Feed struct {
-	Store  *feed.Store
-	Notify *feed.Notifier
-	Scope  feed.Scope // what config.toml lets the server buffer
+	Store *feed.Store
+	Scope feed.Scope // what config.toml lets the server buffer
 }
 
 // maxWait stays below ToolTimeout so a long poll ends with an answer.
@@ -68,7 +67,7 @@ func (s *Server) getNewMessages(ctx context.Context, _ *mcp.CallToolRequest, in 
 	for {
 		// Take Ready before reading, or a message stored in between would
 		// not wake this wait.
-		ready := s.feed.Notify.Ready()
+		ready := s.feed.Store.Changed()
 		b, err := s.feed.Store.Fetch(ctx, consumer, in.AckCursor, limit)
 		if err != nil || len(b.Items) > 0 || wait == 0 {
 			return nil, b, err

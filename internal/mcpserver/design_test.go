@@ -206,9 +206,8 @@ func TestOwnDeletesLeaveTheBuffer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	notify := feed.NewNotifier()
-	ready := notify.Ready()
-	s := &Server{feed: &Feed{Store: store, Notify: notify}}
+	ready := store.Changed()
+	s := &Server{feed: &Feed{Store: store}}
 	if err := s.forgetDeleted(ctx, tele.Resolved{Kind: storage.KindChannel, Marked: group}, []int{187}); err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +257,7 @@ func newFeed(t *testing.T) *Feed {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Feed{Store: store, Notify: feed.NewNotifier()}
+	return &Feed{Store: store}
 }
 
 // set_feed_filter only writes the local buffer's consumer table, like
