@@ -248,6 +248,11 @@ func TestFeedChatIDsIsTypedArray(t *testing.T) {
 
 func newFeed(t *testing.T) *Feed {
 	t.Helper()
+	return scopedFeed(t, feed.Scope{})
+}
+
+func scopedFeed(t *testing.T, scope feed.Scope) *Feed {
+	t.Helper()
 	db, err := storage.Open(filepath.Join(t.TempDir(), "f.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +262,7 @@ func newFeed(t *testing.T) *Feed {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Feed{Store: store}
+	return &Feed{Store: store, Consumers: feed.NewConsumers(store, scope, feed.SystemClock)}
 }
 
 // set_feed_filter only writes the local buffer's consumer table, like
@@ -368,8 +373,7 @@ func TestEditToSameTextSucceeds(t *testing.T) {
 // With watch_all a new consumer would read every chat of the account, so
 // it must choose its chats before the first message reaches the agent.
 func TestWatchAllNeedsAChoice(t *testing.T) {
-	fd := newFeed(t)
-	fd.Scope = feed.Scope{All: true}
+	fd := scopedFeed(t, feed.Scope{All: true})
 	cs := connectFeed(t, Policy{MaxDelete: 20}, fd)
 	call := func(tool string, args map[string]any) (bool, string) {
 		t.Helper()
