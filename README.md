@@ -355,7 +355,9 @@ max_upload_mb = 50                       # per send_file file
   `delete_messages` first checks that every ID belongs to the chat you named
   and refuses otherwise.
 - Every write is appended to `~/.local/state/telegram-mcp/audit.log` (tool, chat,
-  message IDs, error) without message text.
+  message IDs, error) without message text. A `send_file` line also has the
+  file's path (or, for inline content, its `file_name`) and size, never its
+  content.
 - `download_media` writes only inside `allowed_roots` (symlinks resolved, `..`
   rejected), reduces file names to one safe component, never overwrites an
   existing file, and checks the size before, during and after the download.
@@ -374,6 +376,14 @@ max_upload_mb = 50                       # per send_file file
   only reads regular files inside `allowed_roots`, refuses hidden paths such
   as `.env` or `.ssh/` (also through symlinks), and checks that the file it
   opened is the one it validated.
+- `send_file` can also send text the agent already holds: `content` and
+  `file_name` in place of `path` (exactly one of `path` and `content`).
+  Nothing is read from disk, so `allowed_roots` does not apply to it; the
+  content must be valid UTF-8 and at most 1 MB (and within
+  `max_upload_mb`), and `file_name` is cut to its base name. The allowlist,
+  `read_only`, the idempotency key and the audit log apply as for a file
+  from disk. There is deliberately no per-call extra root: the caller could
+  widen its own sandbox with it.
 - `view_photo` shows the model a copy scaled to at most 1280 px (5 MB cap).
 - On macOS, `~/Downloads` (the default root), `~/Documents` and `~/Desktop`
   need Files and Folders permission for the app that runs `telegram-mcp`.
