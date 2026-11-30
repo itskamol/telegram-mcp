@@ -144,7 +144,8 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"same messages come again, so nothing is lost if a session ends mid-batch. "+
 				"seq counts across all buffered chats and edits, so gaps in it are normal; use only the returned cursor, "+
 				"and only gap=true means unhandled messages expired. An edited message comes again with the same id and "+
-				"edited=true. Each message says who it is for: mentions_me (it mentions this account), reply_to_me "+
+				"edited=true and, when the earlier version was buffered, previous_text (its first 500 characters; no diff), "+
+				"so do not answer an edit as a new message. Each message says who it is for: mentions_me (it mentions this account), reply_to_me "+
 				"(it replies to this account's message), addressed_to (mentioned users plus the replied-to author; in a "+
 				"private chat every incoming message lists this account) and reply (the replied-to message's from_id, "+
 				"from_name, media and first 200 characters of text, or only its id when it is not in the buffer). "+

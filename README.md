@@ -233,7 +233,13 @@ chooses its chats with `set_feed_filter` (see Filters below).
   release as a deprecated alias. A session still holding the old tool list
   gets an error naming the field; use `set_feed_filter(chat_ids=…)`.
 - **Edits** replace the buffered message and deliver it again, with the same
-  `id` and `edited: true`; **deletes** remove it. `out: true` marks the
+  `id` and `edited: true`, at a new position in the feed. When the
+  earlier version is still in the buffer, the edit also carries
+  `previous_text`: the text before the edit, cut to 500 characters and
+  sanitised like message text (no diff is computed). An edit of a message
+  the buffer never held, and every new message, has no `previous_text`.
+  The who-it-is-for fields below are worked out again for the edited text.
+  **Deletes** remove the message. `out: true` marks the
   account's own messages, except in Saved Messages (see above). A message
   this server sends with `send_message` into another private chat can be
   missing: Telegram answers that call with the new id only, not the
