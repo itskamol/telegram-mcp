@@ -52,10 +52,21 @@ func (f *Telegram) AddUser(u *tg.User) {
 }
 
 // AddChat scripts a basic group (*tg.Chat) or a channel or supergroup
-// (*tg.Channel) the account is in.
+// (*tg.Channel) the account is in. A missing photo is filled in, since
+// Telegram always sends one.
 func (f *Telegram) AddChat(c tg.ChatClass) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	switch c := c.(type) {
+	case *tg.Chat:
+		if c.Photo == nil {
+			c.Photo = &tg.ChatPhotoEmpty{}
+		}
+	case *tg.Channel:
+		if c.Photo == nil {
+			c.Photo = &tg.ChatPhotoEmpty{}
+		}
+	}
 	f.chats = append(f.chats, c)
 }
 

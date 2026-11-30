@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/gotd/td/tg"
@@ -105,5 +106,44 @@ func TestGetMessageThroughTool(t *testing.T) {
 		Arguments: map[string]any{"chat": "me", "message_id": 8}})
 	if err != nil || !res.IsError {
 		t.Fatalf("missing id: %v %v, want a tool error", res, err)
+	}
+}
+
+// fakeForum is a supergroup with topics, -1001889276137 to the tools.
+var fakeForum = &tg.Channel{ID: 1889276137, AccessHash: 9, Title: "Team", Megagroup: true, Forum: true}
+
+func TestListMessagesThroughTool(t *testing.T) {
+	fake := teletest.New(fakeSelf)
+	fake.AddUser(fakeAli)
+	fake.AddChat(fakeForum)
+	in := &tg.PeerChannel{ChannelID: fakeForum.ID}
+	fake.AddMessage(&tg.Message{ID: 10, PeerID: in, FromID: &tg.PeerUser{UserID: fakeAli.ID}, Message: "in General", Date: 1_700_000_000})
+	fake.AddMessage(&tg.Message{ID: 11, PeerID: in, FromID: &tg.PeerUser{UserID: fakeSelf.ID}, Out: true,
+		Message: "topic start, edited", Date: 1_700_000_100, EditDate: 1_700_000_200,
+		ReplyTo: &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: 5}})
+	fake.AddMessage(&tg.Message{ID: 12, PeerID: in, FromID: &tg.PeerUser{UserID: fakeAli.ID},
+		Message: "forwarded reply", Date: 1_700_000_300,
+		ReplyTo: &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: 11, ReplyToTopID: 5},
+		FwdFrom: tg.MessageFwdHeader{FromName: "Somebody", Date: 1_600_000_000}})
+	cs := fakeSession(t, fake, Policy{MaxDelete: 20})
+
+	type page struct {
+		Messages     []toolMessage `json:"messages"`
+		HasMore      bool          `json:"has_more"`
+		NextOffsetID int           `json:"next_offset_id"`
+	}
+	first := callTool[page](t, cs, "list_messages", map[string]any{"chat": -1001889276137, "limit": 2})
+	want := []toolMessage{
+		{ID: 12, ChatID: -1001889276137, FromID: 200, FromName: "Ali Valiyev", Text: "forwarded reply", ReplyTo: 11, TopicID: 5, Forwarded: true},
+		{ID: 11, ChatID: -1001889276137, FromID: 100, FromName: "Me", Text: "topic start, edited", TopicID: 5, Edited: true},
+	}
+	if !slices.Equal(first.Messages, want) || !first.HasMore || first.NextOffsetID != 11 {
+		t.Errorf("first page = %+v\nwant messages %+v, has_more, next_offset_id 11", first, want)
+	}
+
+	rest := callTool[page](t, cs, "list_messages", map[string]any{"chat": -1001889276137, "limit": 2, "offset_id": 11})
+	want = []toolMessage{{ID: 10, ChatID: -1001889276137, FromID: 200, FromName: "Ali Valiyev", Text: "in General"}}
+	if !slices.Equal(rest.Messages, want) || rest.HasMore {
+		t.Errorf("second page = %+v, want %+v and no more", rest, want)
 	}
 }
