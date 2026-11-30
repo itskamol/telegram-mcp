@@ -56,6 +56,8 @@ type feedFilterIn struct {
 	// A pointer: an empty list (back to all chats) differs from no list.
 	ChatIDs   *[]ChatRef `json:"chat_ids,omitempty" jsonschema:"read only these chats; [] reads every watched chat again; omit to keep the current list. Only chats the user set to be watched in config.toml can be chosen"`
 	Direction string     `json:"direction,omitempty" jsonschema:"in (messages to this account; in Saved Messages Telegram marks none as out, so every message there is in), out (its own messages) or both; omit to keep the current one"`
+	Wake      string     `json:"wake,omitempty" jsonschema:"what ends a get_new_messages wait: all (default, every message read) or addressed (mentions_me, reply_to_me, or any incoming private-chat message, Saved Messages included). It never hides a message from a read; omit to keep the current one"`
+	WakeFrom  *[]int64   `json:"wake_from,omitempty" jsonschema:"sender ids (from_id) whose messages always end a wait; [] clears the list; omit to keep it"`
 }
 
 type feedFilterOut struct {
@@ -69,29 +71,32 @@ func (s *Server) setFeedFilter(ctx context.Context, _ *mcp.CallToolRequest, in f
 	if err != nil {
 		return nil, feedFilterOut{}, err
 	}
-	f, cursor, err := s.setFilter(ctx, consumer, in.ChatIDs, in.Direction)
+	f, cursor, err := s.setFilter(ctx, consumer, in)
 	if err != nil {
 		return nil, feedFilterOut{}, err
 	}
 	return nil, feedFilterOut{Consumer: consumer, Filter: f, Cursor: cursor}, nil
 }
 
-// setFilter checks and stores a consumer's filter; nil chats or an empty
-// direction keep that part. The direction is checked first, so a bad one
+// setFilter checks and stores a consumer's filter; omitted parts keep
+// their value. The direction and wake are checked first, so a bad one
 // fails before any chat is resolved through Telegram.
-func (s *Server) setFilter(ctx context.Context, consumer string, refs *[]ChatRef, direction string) (feed.Filter, int64, error) {
-	if err := feed.CheckDirection(direction); err != nil {
+func (s *Server) setFilter(ctx context.Context, consumer string, in feedFilterIn) (feed.Filter, int64, error) {
+	if err := feed.CheckDirection(in.Direction); err != nil {
 		return feed.Filter{}, 0, err
 	}
-	var chats *[]int64
-	if refs != nil {
-		ids, err := s.feedChats(ctx, *refs)
+	if err := feed.CheckWake(in.Wake); err != nil {
+		return feed.Filter{}, 0, err
+	}
+	change := feed.FilterChange{Direction: in.Direction, Wake: in.Wake, WakeFrom: in.WakeFrom}
+	if in.ChatIDs != nil {
+		ids, err := s.feedChats(ctx, *in.ChatIDs)
 		if err != nil {
 			return feed.Filter{}, 0, err
 		}
-		chats = &ids
+		change.Chats = &ids
 	}
-	return s.feed.Consumers.SetFilter(ctx, consumer, chats, direction)
+	return s.feed.Consumers.SetFilter(ctx, consumer, change)
 }
 
 // feedChats resolves a chat filter. It can only narrow what the user set

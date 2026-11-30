@@ -156,6 +156,11 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"other private chats may be missing. set_feed_filter chooses which chats and directions a consumer reads; "+
 				"each answer shows its filter. With watch_all on, a new consumer must choose its chats there before its "+
 				"first read. "+
+				"A consumer's wake filter (set_feed_filter wake, wake_from) decides only what ends a wait: without "+
+				"wait_seconds you get everything pending; with it, the call returns once a waking message is pending, "+
+				"and the batch holds every pending message in order, quiet ones included as context. Each message says "+
+				"wakes=true or false. A wait that ends with no waking message returns no messages and pending=n, the "+
+				"number of quiet messages waiting, and the cursor stays where it was. "+
 				"Acknowledging does not mark anything read on Telegram (mark_chat_read does)."+untrusted, s.getNewMessages)
 		add(srv, "set_feed_filter", "Set Feed Filter", writeLocal,
 			"Choose what a get_new_messages consumer reads: chat_ids (some of the watched chats, [] for all) and direction "+
@@ -163,7 +168,11 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"chat_ids is set here ([] chooses every chat on purpose). The choice is saved for the consumer and also decides "+
 				"what telegram-mcp watch --consumer announces. Omitted fields keep their value; pass only consumer to see "+
 				"the current filter. A new filter applies after the consumer's acknowledged cursor: acknowledged messages "+
-				"never come back, even ones the old filter skipped, so read those with list_messages.", s.setFeedFilter)
+				"never come back, even ones the old filter skipped, so read those with list_messages. "+
+				"wake chooses what ends a get_new_messages wait: all (default) or addressed (mentions_me, reply_to_me, or "+
+				"any incoming private-chat message; in Saved Messages that is every message). wake_from lists sender ids "+
+				"whose messages always wake. The wake filter never hides a message from a read; telegram-mcp watch does "+
+				"not follow it yet.", s.setFeedFilter)
 	}
 	if policy.ReadOnly {
 		return srv
