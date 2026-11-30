@@ -159,6 +159,10 @@ tool to the next:
   says retrying will not help.
 - **Media**: `media` names the attachment kind. `link_preview` is only the
   preview of a link in the text, not a file; stickers carry `sticker_emoji`.
+  A document, voice note, audio or video also carries `file` (`name`,
+  `mime_type`, `size`, `duration_seconds`) in every message tool, the same
+  values `get_media_info` reports; photos and text messages have no `file`.
+  File names are sanitised like sender names.
   `send_message disable_link_preview=true` sends a link without a preview.
 - **Dates** are in the machine's local time zone with their UTC offset;
   `get_me` returns the current local time.
