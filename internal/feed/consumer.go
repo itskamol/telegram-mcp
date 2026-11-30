@@ -120,6 +120,21 @@ func (c *Consumers) mayRead(ctx context.Context, consumer string) error {
 	return nil
 }
 
+// Health says where a consumer stands without fetching, acknowledging or
+// creating anything; a consumer that does not exist yet answers as a new
+// one would read. Under watch_all a consumer that has not chosen its chats
+// gets zero counts: they would tell it about every chat of the account.
+func (c *Consumers) Health(ctx context.Context, consumer string) (Health, error) {
+	h, chosen, err := c.store.health(ctx, consumer)
+	if err != nil {
+		return Health{}, err
+	}
+	if c.scope.All && !chosen {
+		h.Pending, h.PendingWaking, h.Lost, h.DeadLetters = 0, 0, 0, 0
+	}
+	return h, nil
+}
+
 // SetFilter changes what a consumer reads and what wakes it; see
 // Store.SetFilter. Chats must already be resolved and inside the scope.
 func (c *Consumers) SetFilter(ctx context.Context, consumer string, change FilterChange) (Filter, int64, error) {

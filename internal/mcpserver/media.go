@@ -9,9 +9,9 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -208,9 +208,15 @@ const maxCaptionLen = 1024
 // maxPhotoSize is the largest file Telegram accepts as a compressed photo.
 const maxPhotoSize = 10 << 20
 
+// maxInlineContent caps send_file's content: text an agent holds, not a
+// way to send big data past allowed_roots.
+const maxInlineContent = 1 << 20
+
 type sendFileIn struct {
 	Chat           ChatRef `json:"chat" jsonschema:"chat id from list_chats (number or string), @username, or me"`
-	Path           string  `json:"path" jsonschema:"file inside the allowed directories; a relative path is inside the first one"`
+	Path           string  `json:"path,omitempty" jsonschema:"file inside the allowed directories; a relative path is inside the first one. Give path or content, not both"`
+	Content        string  `json:"content,omitempty" jsonschema:"text to send as a file instead of a path: UTF-8, at most 1 MB; needs file_name"`
+	FileName       string  `json:"file_name,omitempty" jsonschema:"name of the file made from content, e.g. report.csv; directories are dropped"`
 	Caption        string  `json:"caption,omitempty" jsonschema:"optional caption, up to 1024 characters after formatting"`
 	ParseMode      string  `json:"parse_mode,omitempty" jsonschema:"plain (default), markdown or html, for the caption"`
 	AsDocument     bool    `json:"as_document,omitempty" jsonschema:"send images as files instead of compressed photos"`
@@ -221,18 +227,73 @@ type sendFileIn struct {
 
 func (in sendFileIn) idempotencyKey() string { return in.IdempotencyKey }
 
+// uploadSource is what send_file sends: a name, a size and the bytes,
+// from a file on disk or from inline content.
+type uploadSource struct {
+	name  string
+	size  int64
+	body  io.Reader
+	at    io.ReaderAt // the same bytes, for MIME sniffing
+	text  bool        // inline content: always a document, never a photo
+	audit audit.Entry // what the audit line says about the file
+	close func() error
+}
+
+// diskSource opens path through the path guard, the guard against
+// exfiltration.
+func diskSource(roots []string, path string) (uploadSource, error) {
+	f, fi, err := fsguard.OpenFile(roots, path)
+	if err != nil {
+		return uploadSource{}, err
+	}
+	return uploadSource{name: fi.Name(), size: fi.Size(), body: f, at: f, close: f.Close,
+		audit: audit.Entry{Path: f.Name(), Size: fi.Size()}}, nil
+}
+
+// inlineSource makes a file of content. Nothing is read from disk, so
+// allowed_roots does not apply.
+func inlineSource(content, fileName string) (uploadSource, error) {
+	if fileName == "" {
+		return uploadSource{}, errors.New("file_name is required with content")
+	}
+	name := filepath.Base(strings.ReplaceAll(fileName, `\`, "/"))
+	if name = strings.TrimSpace(name); name == "" || name == "." || name == ".." || name == "/" {
+		return uploadSource{}, fmt.Errorf("file_name %q has no name left once directories are dropped", fileName)
+	}
+	if len(content) > maxInlineContent {
+		return uploadSource{}, fmt.Errorf("content is %d bytes, over the 1 MB limit for inline content; write it to a file under allowed_roots and send the path", len(content))
+	}
+	if !utf8.ValidString(content) {
+		return uploadSource{}, errors.New("content is not valid UTF-8; inline content must be text")
+	}
+	size := int64(len(content))
+	r := strings.NewReader(content)
+	return uploadSource{name: name, size: size, body: r, at: r, text: true, close: func() error { return nil },
+		audit: audit.Entry{FileName: name, Size: size}}, nil
+}
+
 func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFileIn) (*mcp.CallToolResult, sentOut, error) {
-	// The file check comes first: it is the guard against exfiltration.
-	f, fi, err := fsguard.OpenFile(s.policy.AllowedRoots, in.Path)
+	var src uploadSource
+	var err error
+	switch {
+	case in.Path != "" && in.Content != "":
+		return nil, sentOut{}, errors.New("give path or content, not both")
+	case in.Path != "":
+		src, err = diskSource(s.policy.AllowedRoots, in.Path)
+	case in.Content != "":
+		src, err = inlineSource(in.Content, in.FileName)
+	default:
+		return nil, sentOut{}, errors.New("path or content is required")
+	}
 	if err != nil {
 		return nil, sentOut{}, err
 	}
-	defer f.Close()
-	if fi.Size() == 0 {
+	defer src.close()
+	if src.size == 0 {
 		return nil, sentOut{}, errors.New("file is empty")
 	}
-	if fi.Size() > s.policy.MaxUpload {
-		return nil, sentOut{}, fmt.Errorf("file is %d MB; max_upload_mb allows %d MB", fi.Size()>>20, s.policy.MaxUpload>>20)
+	if src.size > s.policy.MaxUpload {
+		return nil, sentOut{}, fmt.Errorf("file is %d MB; max_upload_mb allows %d MB", src.size>>20, s.policy.MaxUpload>>20)
 	}
 
 	var caption tele.Formatted
@@ -246,25 +307,27 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 	if err != nil {
 		return nil, sentOut{}, err
 	}
-	mimeType := sniffMIME(f, fi.Name())
+	mimeType := sniffMIME(src.at, src.name)
 	up := tele.Upload{
-		File: f, Size: fi.Size(), Name: fi.Name(), MimeType: mimeType,
-		AsPhoto: !in.AsDocument && fi.Size() <= maxPhotoSize &&
+		File: src.body, Size: src.size, Name: src.name, MimeType: mimeType,
+		AsPhoto: !in.AsDocument && !src.text && src.size <= maxPhotoSize &&
 			(mimeType == "image/jpeg" || mimeType == "image/png" || mimeType == "image/webp"),
 	}
 	key := scopedKey("send_file", r.Marked, in.IdempotencyKey)
 	id, err := s.svc.SendFile(ctx, r, up, caption, in.ReplyTo, in.TopicID, tele.RandomID(key, 0))
-	return s.sent("send_file", r.Marked, id, in.ReplyTo, f.Name(), err)
+	e := src.audit
+	e.Tool, e.ChatID = "send_file", r.Marked
+	return s.sentEntry(e, id, in.ReplyTo, err)
 }
 
 // sniffMIME guesses the type from the extension, then from the content.
-func sniffMIME(f *os.File, name string) string {
+func sniffMIME(body io.ReaderAt, name string) string {
 	if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(name))); t != "" {
 		t, _, _ = strings.Cut(t, ";")
 		return t
 	}
 	head := make([]byte, 512)
-	n, _ := f.ReadAt(head, 0)
+	n, _ := body.ReadAt(head, 0)
 	t, _, _ := strings.Cut(http.DetectContentType(head[:n]), ";")
 	return t
 }

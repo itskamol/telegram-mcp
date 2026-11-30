@@ -24,6 +24,13 @@ import (
 // fakeSession serves the tools over fake with a temp peer cache.
 func fakeSession(t *testing.T, fake *teletest.Telegram, p Policy) *mcp.ClientSession {
 	t.Helper()
+	cs, _ := fakeSessionAudit(t, fake, p)
+	return cs
+}
+
+// fakeSessionAudit is fakeSession that also returns the audit log's path.
+func fakeSessionAudit(t *testing.T, fake *teletest.Telegram, p Policy) (*mcp.ClientSession, string) {
+	t.Helper()
 	ctx := context.Background()
 	db, err := storage.Open(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
@@ -35,7 +42,8 @@ func fakeSession(t *testing.T, fake *teletest.Telegram, p Policy) *mcp.ClientSes
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
-	log, err := audit.Open(filepath.Join(t.TempDir(), "audit.log"), "test")
+	logPath := filepath.Join(t.TempDir(), "audit.log")
+	log, err := audit.Open(logPath, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,7 +58,7 @@ func fakeSession(t *testing.T, fake *teletest.Telegram, p Policy) *mcp.ClientSes
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = cs.Close() })
-	return cs
+	return cs, logPath
 }
 
 // callTool calls a tool that must succeed and decodes its answer into T.
