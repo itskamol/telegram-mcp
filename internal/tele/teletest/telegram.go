@@ -172,6 +172,25 @@ func (f *Telegram) answer(in bin.Encoder) (bin.Encoder, error) {
 		}
 		m := f.post(p, &tg.Message{Message: req.Message, Entities: req.Entities, ReplyTo: replyHeader(req.ReplyTo)})
 		return f.sent(m, req.RandomID), nil
+	case *tg.MessagesForwardMessagesRequest:
+		return f.forward(req)
+	case *tg.UploadSaveFilePartRequest:
+		f.savePart(req.FileID, req.FilePart, req.Bytes)
+		return &tg.BoolTrue{}, nil
+	case *tg.UploadSaveBigFilePartRequest:
+		f.savePart(req.FileID, req.FilePart, req.Bytes)
+		return &tg.BoolTrue{}, nil
+	case *tg.MessagesSendMediaRequest:
+		p, err := f.peer(req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		media, err := f.uploadedMedia(req.Media)
+		if err != nil {
+			return nil, err
+		}
+		m := f.post(p, &tg.Message{Message: req.Message, Entities: req.Entities, Media: media, ReplyTo: replyHeader(req.ReplyTo)})
+		return f.sent(m, req.RandomID), nil
 	}
 	return nil, fmt.Errorf("teletest: no answer scripted for %T", in)
 }
@@ -338,6 +357,87 @@ func (f *Telegram) sent(m *tg.Message, randomID int64) *tg.Updates {
 		Updates: []tg.UpdateClass{&tg.UpdateMessageID{ID: m.ID, RandomID: randomID}, newMessage(m)},
 		Users:   f.userClasses(), Chats: slices.Clone(f.chats), Date: m.Date,
 	}
+}
+
+// forward copies messages of FromPeer into ToPeer, marked as forwarded,
+// and answers one new id per random id.
+func (f *Telegram) forward(req *tg.MessagesForwardMessagesRequest) (bin.Encoder, error) {
+	from, err := f.peer(req.FromPeer)
+	if err != nil {
+		return nil, err
+	}
+	to, err := f.peer(req.ToPeer)
+	if err != nil {
+		return nil, err
+	}
+	if len(req.RandomID) != len(req.ID) {
+		return nil, tgerr.New(400, "RANDOM_ID_INVALID")
+	}
+	var orig []*tg.Message
+	for _, id := range req.ID {
+		i := slices.IndexFunc(f.msgs, func(m *tg.Message) bool { return m.ID == id && samePeer(m.PeerID, from) })
+		if i < 0 {
+			return nil, tgerr.New(400, "MESSAGE_ID_INVALID")
+		}
+		orig = append(orig, f.msgs[i])
+	}
+	upd := &tg.Updates{Users: f.userClasses(), Chats: slices.Clone(f.chats), Date: int(time.Now().Unix())}
+	for i, o := range orig {
+		source := o.FromID
+		if source == nil {
+			source = o.PeerID
+		}
+		var reply tg.MessageReplyHeaderClass
+		if req.TopMsgID != 0 {
+			reply = &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: req.TopMsgID}
+		}
+		m := f.post(to, &tg.Message{Message: o.Message, Entities: o.Entities, Media: o.Media, ReplyTo: reply,
+			FwdFrom: tg.MessageFwdHeader{FromID: source, Date: o.Date}})
+		upd.Updates = append(upd.Updates, &tg.UpdateMessageID{ID: m.ID, RandomID: req.RandomID[i]}, newMessage(m))
+	}
+	return upd, nil
+}
+
+// savePart keeps a copy: the uploader may reuse its buffer.
+func (f *Telegram) savePart(fileID int64, part int, b []byte) {
+	if f.parts[fileID] == nil {
+		f.parts[fileID] = map[int][]byte{}
+	}
+	f.parts[fileID][part] = slices.Clone(b)
+}
+
+// uploadedMedia is the media a message gets for an uploaded file, which
+// must have been uploaded in full first.
+func (f *Telegram) uploadedMedia(in tg.InputMediaClass) (tg.MessageMediaClass, error) {
+	var file tg.InputFileClass
+	switch in := in.(type) {
+	case *tg.InputMediaUploadedPhoto:
+		file = in.File
+	case *tg.InputMediaUploadedDocument:
+		file = in.File
+	default:
+		return nil, fmt.Errorf("teletest: no answer scripted for media %T", in)
+	}
+	var id int64
+	var parts int
+	switch file := file.(type) {
+	case *tg.InputFile:
+		id, parts = file.ID, file.Parts
+	case *tg.InputFileBig:
+		id, parts = file.ID, file.Parts
+	}
+	got := f.parts[id]
+	for i := 0; i < parts; i++ {
+		if _, ok := got[i]; !ok {
+			return nil, tgerr.New(400, "FILE_PARTS_INVALID")
+		}
+	}
+	size := int64(len(joinParts(got)))
+	if in, ok := in.(*tg.InputMediaUploadedDocument); ok {
+		return &tg.MessageMediaDocument{Document: &tg.Document{ID: id, MimeType: in.MimeType, Size: size,
+			Attributes: in.Attributes}}, nil
+	}
+	return &tg.MessageMediaPhoto{Photo: &tg.Photo{ID: id, Sizes: []tg.PhotoSizeClass{&tg.PhotoSize{Type: "x", Size: int(size)}}}}, nil
 }
 
 func newMessage(m *tg.Message) tg.UpdateClass {

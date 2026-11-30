@@ -1,8 +1,10 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -185,4 +187,69 @@ func TestSendMessageThroughTool(t *testing.T) {
 type toolSent struct {
 	ChatID    int64 `json:"chat_id"`
 	MessageID int   `json:"message_id"`
+}
+
+func TestForwardMessagesThroughTool(t *testing.T) {
+	fake := teletest.New(fakeSelf)
+	fake.AddUser(fakeAli)
+	fake.AddChat(fakeForum)
+	fake.AddMessage(&tg.Message{ID: 12, PeerID: &tg.PeerChannel{ChannelID: fakeForum.ID}, FromID: &tg.PeerUser{UserID: fakeAli.ID}, Message: "keep this"})
+	fake.AddMessage(&tg.Message{ID: 7, PeerID: &tg.PeerUser{UserID: fakeSelf.ID}, Message: "older note"})
+	cs := fakeSession(t, fake, Policy{MaxDelete: 20})
+
+	type forwarded struct {
+		ToChatID   int64 `json:"to_chat_id"`
+		MessageIDs []int `json:"message_ids"`
+	}
+	got := callTool[forwarded](t, cs, "forward_messages", map[string]any{"from_chat": -1001889276137, "message_ids": []int{12}, "to_chat": "me"})
+	if got.ToChatID != 100 || !slices.Equal(got.MessageIDs, []int{8}) {
+		t.Errorf("forward_messages = %+v, want message 8 in chat 100", got)
+	}
+	reqs := teletest.Recorded[*tg.MessagesForwardMessagesRequest](fake)
+	if len(reqs) != 1 || !slices.Equal(reqs[0].ID, []int{12}) {
+		t.Fatalf("forwards recorded = %+v, want one of message 12", reqs)
+	}
+	if p, ok := reqs[0].FromPeer.(*tg.InputPeerChannel); !ok || p.ChannelID != 1889276137 {
+		t.Errorf("from = %#v", reqs[0].FromPeer)
+	}
+	if _, ok := reqs[0].ToPeer.(*tg.InputPeerSelf); !ok {
+		t.Errorf("to = %#v, want Saved Messages", reqs[0].ToPeer)
+	}
+	echo := callTool[toolMessage](t, cs, "get_message", map[string]any{"chat": "me", "message_id": 8})
+	if echo.Text != "keep this" || !echo.Forwarded {
+		t.Errorf("forwarded message reads back as %+v", echo)
+	}
+}
+
+func TestSendFileThroughTool(t *testing.T) {
+	root := t.TempDir()
+	content := []byte("meeting at ten\n")
+	if err := os.WriteFile(filepath.Join(root, "note.txt"), content, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := teletest.New(fakeSelf)
+	cs := fakeSession(t, fake, Policy{MaxDelete: 20, AllowedRoots: []string{root}, MaxUpload: 1 << 20})
+
+	got := callTool[toolSent](t, cs, "send_file", map[string]any{"chat": "me", "path": "note.txt", "caption": "notes"})
+	if got.ChatID != 100 || got.MessageID != 1 {
+		t.Errorf("send_file = %+v, want message 1 in chat 100", got)
+	}
+	parts := teletest.Recorded[*tg.UploadSaveFilePartRequest](fake)
+	if len(parts) != 1 {
+		t.Fatalf("%d parts uploaded, want 1", len(parts))
+	}
+	if up := fake.Uploaded(parts[0].FileID); !bytes.Equal(up, content) {
+		t.Errorf("uploaded %q, want %q", up, content)
+	}
+	media := teletest.Recorded[*tg.MessagesSendMediaRequest](fake)
+	if len(media) != 1 || media[0].Message != "notes" {
+		t.Fatalf("sendMedia recorded = %+v, want one with the caption", media)
+	}
+	doc, ok := media[0].Media.(*tg.InputMediaUploadedDocument)
+	if !ok || doc.MimeType != "text/plain" {
+		t.Fatalf("media = %#v, want a text/plain document", media[0].Media)
+	}
+	if f, ok := doc.File.(*tg.InputFile); !ok || f.ID != parts[0].FileID || f.Name != "note.txt" {
+		t.Errorf("file = %#v, want the uploaded note.txt", doc.File)
+	}
 }
