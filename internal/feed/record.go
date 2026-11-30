@@ -22,6 +22,9 @@ type Record struct {
 	ReplyToMe   bool           `json:"reply_to_me" jsonschema:"the replied-to message was sent by this account"`
 	AddressedTo []tele.Mention `json:"addressed_to,omitempty" jsonschema:"users mentioned plus the author of the replied-to message; in a private chat every incoming message lists this account"`
 	Reply       *Reply         `json:"reply,omitempty" jsonschema:"the replied-to message; only its id when it is not in the buffer"`
+	// PreviousText is set only on an edit whose earlier version is still
+	// in the buffer; no diff is computed.
+	PreviousText string `json:"previous_text,omitempty" jsonschema:"on an edit, the first 500 characters of the text before it, when the earlier version was buffered"`
 }
 
 // Reply is what a reply's target says, from the buffer.
@@ -33,8 +36,12 @@ type Reply struct {
 	Media    string `json:"media,omitempty"`
 }
 
-// replyTextLimit is how much of the replied-to text a reply carries.
-const replyTextLimit = 200
+// replyTextLimit is how much of the replied-to text a reply carries, and
+// previousTextLimit how much of the earlier text an edit carries.
+const (
+	replyTextLimit    = 200
+	previousTextLimit = 500
+)
 
 // ingest builds the record of one message from a Telegram update. Finding
 // the reply target is best effort: a miss or a failed lookup leaves only
@@ -75,6 +82,13 @@ func (h *Handler) ingest(ctx context.Context, m *tg.Message, kind string, e tg.E
 		}
 	}
 	r.AddressedTo = to.list
+	if x.Edited {
+		// A redelivered or older version gets its own text here, but the
+		// store keeps only a newer edit, so it never lands.
+		if t, found, err := h.Store.Get(ctx, x.ChatID, x.ID); err == nil && found {
+			r.PreviousText = cut(t.Text, previousTextLimit)
+		}
+	}
 	return r, true, nil
 }
 
@@ -95,12 +109,18 @@ func (h *Handler) sameChat(m *tg.Message) bool {
 }
 
 func replyOf(t Record) *Reply {
-	text := []rune(t.Text)
-	if len(text) > replyTextLimit {
-		text = text[:replyTextLimit]
-	}
 	return &Reply{ID: t.ID, FromID: t.FromID, FromName: sanitize.Name(t.FromName),
-		Text: sanitize.Text(string(text)), Media: t.Media}
+		Text: cut(t.Text, replyTextLimit), Media: t.Media}
+}
+
+// cut keeps the first n characters of a buffered text, sanitised like
+// message text.
+func cut(s string, n int) string {
+	text := []rune(s)
+	if len(text) > n {
+		text = text[:n]
+	}
+	return sanitize.Text(string(text))
 }
 
 // addressees collects users once each, by id or else by username.
