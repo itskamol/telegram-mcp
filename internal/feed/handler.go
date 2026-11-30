@@ -53,7 +53,6 @@ func (s Scope) Has(chat int64) bool {
 // that update is never persisted and Telegram redelivers it after restart.
 type Handler struct {
 	Store   *Store
-	Notify  *Notifier
 	Scope   Scope
 	Service *tele.Service // set before updates.Manager runs
 	Log     *slog.Logger
@@ -63,12 +62,18 @@ type Handler struct {
 
 	Retries int
 	Backoff time.Duration
+
+	// ReplyTimeout bounds the one fetch of a reply target outside the
+	// buffer, so an update is handled within it whatever Telegram does.
+	ReplyTimeout time.Duration
+	targets      replyTargets
 }
 
 // NewHandler fills in the defaults.
-func NewHandler(store *Store, notify *Notifier, scope Scope, log *slog.Logger) *Handler {
-	return &Handler{Store: store, Notify: notify, Scope: scope, Log: log,
-		Fatal: make(chan error, 1), Retries: 5, Backoff: 200 * time.Millisecond}
+func NewHandler(store *Store, scope Scope, log *slog.Logger) *Handler {
+	return &Handler{Store: store, Scope: scope, Log: log,
+		Fatal: make(chan error, 1), Retries: 5, Backoff: 200 * time.Millisecond,
+		ReplyTimeout: replyFetchTimeout}
 }
 
 // Register wires the handler into a dispatcher.
@@ -129,11 +134,11 @@ func (h *Handler) message(ctx context.Context, e tg.Entities, mc tg.MessageClass
 		return
 	}
 	h.write(ctx, chat, m.ID, func(ctx context.Context) (bool, error) {
-		x, ok, err := h.Service.Convert(ctx, m, e)
+		r, ok, err := h.ingest(ctx, m, kind, e)
 		if err != nil || !ok {
 			return false, err
 		}
-		return h.Store.Upsert(ctx, kind, x.TopicID, x, m.Date)
+		return h.Store.UpsertRecord(ctx, kind, r.TopicID, r, m.Date)
 	})
 }
 
@@ -142,12 +147,8 @@ func (h *Handler) message(ctx context.Context, e tg.Entities, mc tg.MessageClass
 func (h *Handler) write(ctx context.Context, chat int64, msgID int, op func(context.Context) (bool, error)) {
 	var err error
 	for attempt := range h.Retries {
-		var changed bool
-		if changed, err = op(ctx); err == nil {
-			if changed {
-				h.Notify.Publish()
-			}
-			return
+		if _, err = op(ctx); err == nil {
+			return // the store wakes waiters on a change
 		}
 		if ctx.Err() != nil {
 			// Shutting down: return so gotd can stop. StateStorage refuses

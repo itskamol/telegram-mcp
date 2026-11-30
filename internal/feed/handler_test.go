@@ -37,7 +37,7 @@ func newFixture(t *testing.T, watch Watch) fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := NewHandler(store, NewNotifier(), Scope{Chats: watch}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	h := NewHandler(store, Scope{Chats: watch}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	h.Service = &tele.Service{Peers: storage.NewPeers(db, "default"), SelfID: 1}
 	h.Backoff = time.Millisecond
 	return fixture{db, store, h}
@@ -53,7 +53,7 @@ func channelMsg(id int, reply tg.MessageReplyHeaderClass, text string) *tg.Messa
 
 func stored(t *testing.T, f fixture) map[int]bool {
 	t.Helper()
-	b, err := f.store.Fetch(context.Background(), "test", 0, 100)
+	b, err := readNow(f.store, context.Background(), "test", 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestTopicFilterFailsClosed(t *testing.T) {
 func TestWholeChatWatchKeepsTopics(t *testing.T) {
 	f := newFixture(t, Watch{group: nil})
 	f.h.message(context.Background(), tg.Entities{}, channelMsg(3, &tg.MessageReplyHeader{ForumTopic: true, ReplyToMsgID: noteTopic}, "x"))
-	b, _ := f.store.Fetch(context.Background(), "t", 0, 10)
+	b, _ := readNow(f.store, context.Background(), "t", 0, 10)
 	if len(b.Items) != 1 || b.Items[0].TopicID != noteTopic {
 		t.Fatalf("whole-chat watch: %+v", b.Items)
 	}
@@ -102,14 +102,14 @@ func TestWholeChatWatchKeepsTopics(t *testing.T) {
 
 func TestPublishOnlyOnChange(t *testing.T) {
 	f := newFixture(t, Watch{group: nil})
-	ready := f.h.Notify.Ready()
+	ready := f.store.Changed()
 	f.h.message(context.Background(), tg.Entities{}, channelMsg(1, nil, "a"))
 	select {
 	case <-ready:
 	default:
 		t.Fatal("new message did not wake waiters")
 	}
-	ready = f.h.Notify.Ready()
+	ready = f.store.Changed()
 	f.h.message(context.Background(), tg.Entities{}, channelMsg(1, nil, "a")) // redelivery
 	select {
 	case <-ready:

@@ -5,7 +5,7 @@
 //	telegram-mcp status [--account name]
 //	telegram-mcp logout [--account name]
 //	telegram-mcp install claude-desktop|claude-code [--name telegram] [--read-only] [--force]
-//	telegram-mcp watch [--consumer default] [--account name]
+//	telegram-mcp watch [--consumer default] [--settle 0s] [--max-wait 120s] [--account name]
 //	telegram-mcp version
 package main
 
@@ -60,7 +60,8 @@ Usage:
   telegram-mcp status [--account name]
   telegram-mcp logout [--account name]
   telegram-mcp install claude-desktop|claude-code [--name telegram] [--read-only] [--force]
-  telegram-mcp watch  [--consumer default] [--account name]   wake an agent on new messages (below)
+  telegram-mcp watch  [--consumer default] [--settle 0s] [--max-wait 120s] [--account name]
+                      wake an agent on new messages (below)
   telegram-mcp download --chat <chat> --message <id> [--dir d] [--file-name n] [--account name]
                      download a message's attachment through the running server; waits
                      until done, prints the path (exit 1 on failure)
@@ -71,12 +72,19 @@ Usage:
   telegram-mcp update [--check] [--version v0.9.2]   replace this binary with a release
   telegram-mcp version
 
-watch prints one JSON line per chat with new or edited messages, ids only:
-  {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1}
+watch prints one JSON line per chat with new or edited messages that the
+consumer's wake filter wakes on, ids only:
+  {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1,"quiet":3}
 first_id and last_id are Telegram message ids, not get_new_messages
-cursors; edits says how many of count are edits of earlier messages. watch never acknowledges anything: read and ack with
-get_new_messages for the same consumer. Messages left unacknowledged for
-5 minutes are announced again. It runs until stopped (Ctrl-C, SIGTERM or
+cursors; edits says how many of count are edits of earlier messages; quiet
+counts the chat's pending messages that do not wake. When messages the
+consumer would have read expired unacknowledged, it prints {"lost":3} once,
+ending any settle; get_new_messages then reports gap and the same lost.
+Under watch_all a consumer that has not chosen its chats gets no lines.
+watch never acknowledges anything: read and ack with
+get_new_messages for the same consumer. Waking messages left unacknowledged for
+5 minutes are announced again. With --settle 30s, a burst prints once its
+chats have been quiet for 30s, and by --max-wait at the latest. It runs until stopped (Ctrl-C, SIGTERM or
 SIGALRM) or until its output is closed.
 
 Settings live in ~/.config/telegram-mcp/config.toml (see "status").
@@ -286,7 +294,7 @@ func runServe(ctx context.Context, args []string) error {
 			}
 			var feedTool *mcpserver.Feed
 			if fw != nil {
-				feedTool = &mcpserver.Feed{Store: fw.store, Notify: fw.handler.Notify, Scope: scope}
+				feedTool = &mcpserver.Feed{Store: fw.store, Consumers: feed.NewConsumers(fw.store, scope, feed.SystemClock)}
 			}
 			// One download registry for both servers, on the client's context:
 			// a read-only and a full session must not fetch one file twice.
@@ -355,7 +363,7 @@ func newFeedWiring(ctx context.Context, e *env, scope feed.Scope, log *slog.Logg
 	if err != nil {
 		return nil, err
 	}
-	h := feed.NewHandler(store, feed.NewNotifier(), scope, log)
+	h := feed.NewHandler(store, scope, log)
 	d := tg.NewUpdateDispatcher()
 	h.Register(d)
 	gaps := updates.New(updates.Config{Handler: d, Storage: state, AccessHasher: state, UserAccessHasher: state})
@@ -591,25 +599,65 @@ func runInstall(ctx context.Context, args []string) error {
 // It reads the database next to the running server without its lock and
 // never acknowledges: the agent reads and acks through get_new_messages.
 func runWatch(ctx context.Context, args []string) error {
-	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
-	account := fs.String("account", config.DefaultAccount, "account label")
-	consumer := fs.String("consumer", "default", "get_new_messages consumer whose acknowledgements end re-announcements")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if err := config.ValidateAccount(*account); err != nil {
+	o, err := parseWatchFlags(args)
+	if err != nil {
 		return err
 	}
 	paths, err := config.ResolvePaths()
 	if err != nil {
 		return err
 	}
+	// watch_all decides, as in the server, whether a consumer must choose
+	// its chats before it hears of any.
+	cfg, err := config.Load(paths)
+	if err != nil {
+		return err
+	}
 	w := &feed.Watcher{
-		Path: paths.DB, Account: *account, Consumer: *consumer,
-		Every: 500 * time.Millisecond, Stale: 5 * time.Minute, Out: os.Stdout,
+		Path: paths.DB, Account: o.account, Consumer: o.consumer,
+		Every: 500 * time.Millisecond, Stale: 5 * time.Minute,
+		Settle: o.settle, MaxWait: o.maxWait, WatchAll: cfg.WatchAll, Out: os.Stdout,
 		Log: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 	}
 	return w.Run(ctx)
+}
+
+// watchOptions are the flags of `telegram-mcp watch`.
+type watchOptions struct {
+	account, consumer string
+	settle, maxWait   time.Duration
+}
+
+// parseWatchFlags parses and checks watch's flags.
+func parseWatchFlags(args []string) (watchOptions, error) {
+	o := watchOptions{maxWait: 120 * time.Second}
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	fs.StringVar(&o.account, "account", config.DefaultAccount, "account label")
+	fs.StringVar(&o.consumer, "consumer", "default", "get_new_messages consumer whose acknowledgements end re-announcements")
+	fs.Var((*duration)(&o.settle), "settle", "after the first waking message, wait until the consumer's chats were quiet this long before printing (e.g. 30s; 0 prints at once)")
+	fs.Var((*duration)(&o.maxWait), "max-wait", "the longest a settle holds a line back, from the first waking message")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if err := config.ValidateAccount(o.account); err != nil {
+		return o, err
+	}
+	return o, feed.CheckSettle(o.settle, o.maxWait)
+}
+
+// duration is a flag.Value that names the expected format when a value is
+// not a duration, such as a bare number of seconds.
+type duration time.Duration
+
+func (d *duration) String() string { return time.Duration(*d).String() }
+
+func (d *duration) Set(s string) error {
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return errors.New("want a duration such as 30s or 2m")
+	}
+	*d = duration(v)
+	return nil
 }
 
 // sweepPartials removes the temp files of downloads a killed server left

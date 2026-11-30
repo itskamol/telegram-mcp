@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/itskamol/telegram-mcp-go/internal/storage"
-	"github.com/itskamol/telegram-mcp-go/internal/tele"
 )
 
 const schema = `
@@ -33,12 +32,16 @@ CREATE TABLE IF NOT EXISTS feed_messages (
 	seq         INTEGER NOT NULL,
 	body        TEXT    NOT NULL,
 	out         INTEGER NOT NULL DEFAULT 0,
+	mentions_me INTEGER NOT NULL DEFAULT 0,
+	reply_to_me INTEGER NOT NULL DEFAULT 0,
+	from_id     INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (account, chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS feed_messages_seq ON feed_messages (account, seq);
 CREATE TABLE IF NOT EXISTS feed_counter (
 	account        TEXT PRIMARY KEY,
 	seq            INTEGER NOT NULL DEFAULT 0,
+	-- unused: losses are counted per consumer (feed_consumers.lost)
 	pruned_through INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS feed_consumers (
@@ -49,6 +52,11 @@ CREATE TABLE IF NOT EXISTS feed_consumers (
 	chat_ids  TEXT    NOT NULL DEFAULT '',
 	direction TEXT    NOT NULL DEFAULT 'both',
 	chats_chosen INTEGER NOT NULL DEFAULT 0,
+	lost         INTEGER NOT NULL DEFAULT 0,
+	lost_through INTEGER NOT NULL DEFAULT 0,
+	wake      TEXT    NOT NULL DEFAULT 'all',
+	wake_from TEXT    NOT NULL DEFAULT '',
+	last_read INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (account, name)
 );
 CREATE TABLE IF NOT EXISTS feed_dead_letters (
@@ -63,7 +71,9 @@ CREATE TABLE IF NOT EXISTS feed_dead_letters (
 // Item is one buffered message as get_new_messages returns it.
 type Item struct {
 	Seq int64 `json:"seq" jsonschema:"position in the buffer, one counter across all chats and edits; not a message id"`
-	tele.Message
+	// Wakes is never left out, so a quiet message reads as false.
+	Wakes bool `json:"wakes" jsonschema:"the consumer's wake filter lets this message end a wait; false marks context that came along"`
+	Record
 }
 
 // Directions a consumer can read: messages to this account, its own
@@ -74,10 +84,29 @@ const (
 	DirectionBoth = "both"
 )
 
-// Filter is what a consumer reads of the buffer.
+// Wake filters: what ends a wait. Every message wakes, or only one for
+// this account.
+const (
+	WakeAll       = "all"
+	WakeAddressed = "addressed"
+)
+
+// Filter is what a consumer reads of the buffer, and which of it wakes a
+// wait. The wake part never hides a message from a read.
 type Filter struct {
 	ChatIDs   []int64 `json:"chat_ids" jsonschema:"chats this consumer reads; empty means every watched chat"`
 	Direction string  `json:"direction" jsonschema:"in (messages to this account), out (its own) or both"`
+	Wake      string  `json:"wake" jsonschema:"what ends a wait: all, or addressed (mentions_me, reply_to_me or an incoming private-chat message)"`
+	WakeFrom  []int64 `json:"wake_from" jsonschema:"senders whose messages always end a wait"`
+}
+
+// FilterChange is a SetFilter call. A nil list or an empty string
+// leaves that part as it is.
+type FilterChange struct {
+	Chats     *[]int64 // empty means every buffered chat
+	Direction string
+	Wake      string
+	WakeFrom  *[]int64 // empty means no sender
 }
 
 // Batch is one get_new_messages answer.
@@ -85,16 +114,40 @@ type Batch struct {
 	Items   []Item `json:"messages"`
 	Cursor  int64  `json:"cursor" jsonschema:"pass as ack_cursor once these messages are handled"`
 	HasMore bool   `json:"has_more"`
-	// Gap means messages this consumer had not acknowledged were pruned
-	// by retention before it read them.
-	Gap    bool   `json:"gap,omitempty"`
-	Filter Filter `json:"filter" jsonschema:"what this consumer reads, as set with set_feed_filter"`
+	// Gap means messages this consumer would have read were pruned by
+	// retention before it acknowledged them; Lost says how many. Both
+	// repeat until an ack moves the cursor past the loss.
+	Gap  bool  `json:"gap,omitempty"`
+	Lost int64 `json:"lost,omitempty" jsonschema:"how many messages this consumer would have read expired before it acknowledged them"`
+	// Pending is set only when a wait ended with no waking message.
+	Pending int    `json:"pending,omitempty" jsonschema:"set when a wait ended with no message for the wake filter: how many quiet messages are waiting; call without wait_seconds to read them"`
+	Filter  Filter `json:"filter" jsonschema:"what this consumer reads, as set with set_feed_filter"`
 }
 
-// Store is the per-account buffer.
+// Store is the per-account buffer. Every mutation that changes it wakes
+// waiters once it is committed, so no caller has to.
 type Store struct {
 	db      *storage.DB
 	account string
+	changed *Notifier
+	// now stamps a consumer's last read; tests replace it.
+	now func() time.Time
+}
+
+// Changed returns a channel that is closed at the next committed change.
+// Take it before reading the buffer: taking it after could miss a change
+// that lands in between.
+func (s *Store) Changed() <-chan struct{} { return s.changed.Ready() }
+
+// commit commits tx and wakes waiters if it changed the buffer.
+func (s *Store) commit(tx *sql.Tx, changed bool) error {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if changed {
+		s.changed.Publish()
+	}
+	return nil
 }
 
 // ErrAckAhead means an ack_cursor larger than anything delivered.
@@ -113,6 +166,21 @@ var added = []struct{ table, column, ddl, fill string }{
 	// Consumers from before the column keep reading as they did.
 	{"feed_consumers", "chats_chosen", `ALTER TABLE feed_consumers ADD COLUMN chats_chosen INTEGER NOT NULL DEFAULT 0`,
 		`UPDATE feed_consumers SET chats_chosen = 1`},
+	// Losses are counted per consumer at prune time. Consumers from
+	// before start with none: the old account-wide mark could not tell a
+	// real loss from another chat's prune.
+	{"feed_consumers", "lost", `ALTER TABLE feed_consumers ADD COLUMN lost INTEGER NOT NULL DEFAULT 0`, ""},
+	{"feed_consumers", "lost_through", `ALTER TABLE feed_consumers ADD COLUMN lost_through INTEGER NOT NULL DEFAULT 0`, ""},
+	// What a wake filter queries. Rows buffered before read as false and
+	// are not backfilled.
+	{"feed_messages", "mentions_me", `ALTER TABLE feed_messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0`, ""},
+	{"feed_messages", "reply_to_me", `ALTER TABLE feed_messages ADD COLUMN reply_to_me INTEGER NOT NULL DEFAULT 0`, ""},
+	{"feed_messages", "from_id", `ALTER TABLE feed_messages ADD COLUMN from_id INTEGER NOT NULL DEFAULT 0`, ""},
+	// Existing consumers keep waking for every message.
+	{"feed_consumers", "wake", `ALTER TABLE feed_consumers ADD COLUMN wake TEXT NOT NULL DEFAULT 'all'`, ""},
+	{"feed_consumers", "wake_from", `ALTER TABLE feed_consumers ADD COLUMN wake_from TEXT NOT NULL DEFAULT ''`, ""},
+	// Unix seconds of the last fetch; consumers from before read as never.
+	{"feed_consumers", "last_read", `ALTER TABLE feed_consumers ADD COLUMN last_read INTEGER NOT NULL DEFAULT 0`, ""},
 }
 
 // NewStore creates the tables if needed and adds columns that older
@@ -126,7 +194,7 @@ func NewStore(ctx context.Context, db *storage.DB, account string) (*Store, erro
 			return nil, fmt.Errorf("feed schema: add %s.%s: %w", c.table, c.column, err)
 		}
 	}
-	return &Store{db: db, account: account}, nil
+	return &Store{db: db, account: account, changed: NewNotifier(), now: time.Now}, nil
 }
 
 // addColumn adds and fills a column in one transaction, so a crash can
@@ -153,26 +221,43 @@ func addColumn(ctx context.Context, db *storage.DB, table, column, ddl, fill str
 	return tx.Commit()
 }
 
-// inChats is the SQL condition for a consumer's chat filter, stored as a
-// JSON array of chat ids; empty means every buffered chat. It takes the
-// filter twice.
-const inChats = `(? = '' OR chat_id IN (SELECT value FROM json_each(?)))`
+// inChatsOf is the SQL condition for a consumer's chat filter, stored as
+// a JSON array of chat ids in list; empty means every buffered chat.
+func inChatsOf(list string) string {
+	return `(` + list + ` = '' OR chat_id IN (SELECT value FROM json_each(` + list + `)))`
+}
 
-// inDirection is the SQL condition for a consumer's direction. It takes
-// the direction twice.
-const inDirection = `(? = 'both' OR out = (? = 'out'))`
+// inDirectionOf is the SQL condition for a consumer's direction d.
+func inDirectionOf(d string) string { return `(` + d + ` = 'both' OR out = (` + d + ` = 'out'))` }
 
-// SetFilter changes what a consumer reads and returns the result with the
-// consumer's acknowledged offset. A nil chats or an empty direction leaves
-// that part as it is; an empty chats list means every buffered chat.
+// inChats and inDirection take the filter as arguments, each twice.
+var (
+	inChats     = inChatsOf(`?`)
+	inDirection = inDirectionOf(`?`)
+)
+
+// wakes is the SQL condition for a consumer's wake filter: every message,
+// or one that mentions or replies to this account, an incoming message of
+// a private chat, or one from a listed sender. It takes the wake filter and
+// the sender list.
+const wakes = `(? = 'all' OR mentions_me = 1 OR reply_to_me = 1 OR (peer_kind = 'user' AND out = 0)
+	OR from_id IN (SELECT value FROM json_each(NULLIF(?, ''))))`
+
+// SetFilter changes what a consumer reads and what wakes it, and returns
+// the result with the consumer's acknowledged offset. A nil list or an
+// empty string leaves that part as it is; an empty chats list means every
+// buffered chat.
 //
 // A new filter applies after the acknowledged offset only: messages not
 // acknowledged yet are delivered under it, acknowledged ones never come
 // back, even if the filter skipped them. One offset serves every chat and
 // direction, so bringing those back would mean delivering everything
 // after them again.
-func (s *Store) SetFilter(ctx context.Context, consumer string, chats *[]int64, direction string) (Filter, int64, error) {
-	if err := CheckDirection(direction); err != nil {
+func (s *Store) SetFilter(ctx context.Context, consumer string, c FilterChange) (Filter, int64, error) {
+	if err := CheckDirection(c.Direction); err != nil {
+		return Filter{}, 0, err
+	}
+	if err := CheckWake(c.Wake); err != nil {
 		return Filter{}, 0, err
 	}
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
@@ -184,50 +269,51 @@ func (s *Store) SetFilter(ctx context.Context, consumer string, chats *[]int64, 
 		s.account, consumer); err != nil {
 		return Filter{}, 0, err
 	}
-	if chats != nil {
-		list := ""
-		if len(*chats) > 0 {
-			b, err := json.Marshal(*chats)
-			if err != nil {
-				return Filter{}, 0, err
-			}
-			list = string(b)
+	set := func(column string, v any) error {
+		_, err := tx.ExecContext(ctx, `UPDATE feed_consumers SET `+column+` = ? WHERE account = ? AND name = ?`,
+			v, s.account, consumer)
+		return err
+	}
+	if c.Chats != nil {
+		if err := set("chat_ids", idList(*c.Chats)); err != nil {
+			return Filter{}, 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE feed_consumers SET chat_ids = ?, chats_chosen = 1 WHERE account = ? AND name = ?`,
-			list, s.account, consumer); err != nil {
+		if err := set("chats_chosen", 1); err != nil {
 			return Filter{}, 0, err
 		}
 	}
-	if direction != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE feed_consumers SET direction = ? WHERE account = ? AND name = ?`,
-			direction, s.account, consumer); err != nil {
+	if c.Direction != "" {
+		if err := set("direction", c.Direction); err != nil {
 			return Filter{}, 0, err
 		}
 	}
-	var committed int64
-	var list, dir string
-	if err := tx.QueryRowContext(ctx, `SELECT committed, chat_ids, direction FROM feed_consumers WHERE account = ? AND name = ?`,
-		s.account, consumer).Scan(&committed, &list, &dir); err != nil {
-		return Filter{}, 0, err
+	if c.Wake != "" {
+		if err := set("wake", c.Wake); err != nil {
+			return Filter{}, 0, err
+		}
 	}
-	f, err := filterOf(list, dir)
+	if c.WakeFrom != nil {
+		if err := set("wake_from", idList(*c.WakeFrom)); err != nil {
+			return Filter{}, 0, err
+		}
+	}
+	r, err := readConsumer(ctx, tx, s.account, consumer)
 	if err != nil {
 		return Filter{}, 0, err
 	}
-	return f, committed, tx.Commit()
+	f, err := r.filter.filter()
+	if err != nil {
+		return Filter{}, 0, err
+	}
+	return f, r.Committed, tx.Commit()
 }
 
 // ChatsChosen reports whether a consumer's chats were ever set, even to
 // "every chat". Under watch_all a consumer must choose before it reads,
 // so that an agent started for one chat does not get all of them.
 func (s *Store) ChatsChosen(ctx context.Context, consumer string) (bool, error) {
-	var chosen bool
-	err := s.db.SQL.QueryRowContext(ctx, `SELECT chats_chosen FROM feed_consumers WHERE account = ? AND name = ?`,
-		s.account, consumer).Scan(&chosen)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	return chosen, err
+	r, err := readConsumer(ctx, s.db.SQL, s.account, consumer)
+	return r.chosen, err
 }
 
 // CheckDirection accepts a direction, or "" for "leave it as it is".
@@ -239,22 +325,54 @@ func CheckDirection(d string) error {
 	return fmt.Errorf("direction must be %s, %s or %s", DirectionIn, DirectionOut, DirectionBoth)
 }
 
-// filterOf decodes a consumer's stored chat list and direction.
-func filterOf(chats, direction string) (Filter, error) {
-	f := Filter{ChatIDs: []int64{}, Direction: direction}
-	if chats == "" {
-		return f, nil
+// CheckWake accepts a wake filter, or "" for "leave it as it is".
+func CheckWake(w string) error {
+	switch w {
+	case "", WakeAll, WakeAddressed:
+		return nil
 	}
-	if err := json.Unmarshal([]byte(chats), &f.ChatIDs); err != nil {
-		return Filter{}, fmt.Errorf("consumer chat_ids: %w", err)
+	return fmt.Errorf("wake must be %s or %s", WakeAll, WakeAddressed)
+}
+
+// idList stores a list of ids as a JSON array, or "" when it is empty.
+func idList(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(ids) // a list of integers always encodes
+	return string(b)
+}
+
+// filterColumns are a consumer's filter columns, as readConsumer scans
+// them into a filterRow.
+const filterColumns = `chat_ids, direction, wake, wake_from`
+
+// filterRow is a consumer's filter as stored; a consumer without a row
+// reads every chat, both directions, and wakes for every message.
+type filterRow struct{ chats, direction, wake, wakeFrom string }
+
+func newFilterRow() filterRow { return filterRow{direction: DirectionBoth, wake: WakeAll} }
+
+// filter decodes the stored lists.
+func (r filterRow) filter() (Filter, error) {
+	f := Filter{ChatIDs: []int64{}, Direction: r.direction, Wake: r.wake, WakeFrom: []int64{}}
+	if r.chats != "" {
+		if err := json.Unmarshal([]byte(r.chats), &f.ChatIDs); err != nil {
+			return Filter{}, fmt.Errorf("consumer chat_ids: %w", err)
+		}
+	}
+	if r.wakeFrom != "" {
+		if err := json.Unmarshal([]byte(r.wakeFrom), &f.WakeFrom); err != nil {
+			return Filter{}, fmt.Errorf("consumer wake_from: %w", err)
+		}
 	}
 	return f, nil
 }
 
-// Upsert stores a new message or a newer edit of one and reports whether
-// the buffer changed. Redelivery of the same version changes nothing and
-// takes no seq.
-func (s *Store) Upsert(ctx context.Context, peerKind string, topicID int, m tele.Message, dateUnix int) (bool, error) {
+// UpsertRecord stores a new message or a newer edit of one and reports
+// whether the buffer changed. Redelivery of the same version changes
+// nothing and takes no seq.
+func (s *Store) UpsertRecord(ctx context.Context, peerKind string, topicID int, m Record, dateUnix int) (bool, error) {
 	body, err := json.Marshal(m)
 	if err != nil {
 		return false, err
@@ -271,12 +389,15 @@ func (s *Store) Upsert(ctx context.Context, peerKind string, topicID int, m tele
 	}
 	next++
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO feed_messages (account, chat_id, message_id, peer_kind, topic_id, date_unix, edit_date, seq, body, out)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO feed_messages (account, chat_id, message_id, peer_kind, topic_id, date_unix, edit_date, seq, body, out,
+			mentions_me, reply_to_me, from_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (account, chat_id, message_id) DO UPDATE
-			SET body = excluded.body, edit_date = excluded.edit_date, seq = excluded.seq
+			SET body = excluded.body, edit_date = excluded.edit_date, seq = excluded.seq,
+				mentions_me = excluded.mentions_me, reply_to_me = excluded.reply_to_me, from_id = excluded.from_id
 			WHERE excluded.edit_date > feed_messages.edit_date`,
-		s.account, m.ChatID, m.ID, peerKind, topicID, dateUnix, m.EditDate, next, string(body), m.Out)
+		s.account, m.ChatID, m.ID, peerKind, topicID, dateUnix, m.EditDate, next, string(body), m.Out,
+		m.MentionsMe, m.ReplyToMe, m.FromID)
 	if err != nil {
 		return false, err
 	}
@@ -286,7 +407,28 @@ func (s *Store) Upsert(ctx context.Context, peerKind string, topicID int, m tele
 	if _, err := tx.ExecContext(ctx, `UPDATE feed_counter SET seq = ? WHERE account = ?`, next, s.account); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	if err := s.commit(tx, true); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Get returns one buffered message, if it is there.
+func (s *Store) Get(ctx context.Context, chatID int64, messageID int) (Record, bool, error) {
+	var body string
+	err := s.db.SQL.QueryRowContext(ctx, `SELECT body FROM feed_messages WHERE account = ? AND chat_id = ? AND message_id = ?`,
+		s.account, chatID, messageID).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, false, nil
+	}
+	if err != nil {
+		return Record{}, false, err
+	}
+	var r Record
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		return Record{}, false, err
+	}
+	return r, true, nil
 }
 
 func (s *Store) counter(ctx context.Context, tx *sql.Tx) (int64, error) {
@@ -329,56 +471,68 @@ func (s *Store) delete(ctx context.Context, where string, arg any, ids []int) (b
 		n, _ := res.RowsAffected()
 		removed += n
 	}
-	return removed > 0, tx.Commit()
+	if err := s.commit(tx, removed > 0); err != nil {
+		return false, err
+	}
+	return removed > 0, nil
 }
 
-// Fetch returns up to limit messages after the consumer's committed
-// offset. ack (the cursor of the previous answer, once processed) is
-// committed first; without it the same messages come again, so a session
-// that died mid-batch loses nothing (at-least-once).
-func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int) (Batch, error) {
+// fetch acknowledges up to ack, then returns up to limit messages after
+// the consumer's committed offset. Without an ack the same messages come
+// again, so a session that died mid-batch loses nothing (at-least-once).
+// With emptyUnlessWaking, a batch without a waking message or a loss comes
+// back empty with its pending count, and delivers nothing.
+func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int, emptyUnlessWaking bool) (Batch, error) {
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return Batch{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
-	var committed, delivered, pruned int64
-	chats, direction := "", DirectionBoth
-	err = tx.QueryRowContext(ctx, `SELECT committed, delivered, chat_ids, direction FROM feed_consumers WHERE account = ? AND name = ?`,
-		s.account, consumer).Scan(&committed, &delivered, &chats, &direction)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return Batch{}, err
-	}
-	filter, err := filterOf(chats, direction)
+	r, err := readConsumer(ctx, tx, s.account, consumer)
 	if err != nil {
 		return Batch{}, err
 	}
-	if ack > delivered {
-		return Batch{}, ErrAckAhead
-	}
-	committed = max(committed, ack)
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(pruned_through), 0) FROM feed_counter WHERE account = ?`,
-		s.account).Scan(&pruned); err != nil {
+	if err := r.acknowledge(ack); err != nil {
 		return Batch{}, err
+	}
+	filter, err := r.filter.filter()
+	if err != nil {
+		return Batch{}, err
+	}
+	lost := r.loss()
+	b := Batch{Cursor: r.Committed, Gap: lost > 0, Lost: lost, Filter: filter}
+	// A loss ends a wait like a waking message.
+	if emptyUnlessWaking && lost == 0 {
+		// Over everything pending, not one batch: quiet messages beyond
+		// the limit must not hide the one that wakes.
+		p, err := r.pending(ctx, tx, s.account, 0)
+		if err != nil {
+			return Batch{}, err
+		}
+		if len(p.Chats) == 0 {
+			b.Items, b.Pending = []Item{}, p.Quiet
+			return b, s.saveOffsets(ctx, tx, consumer, r.Committed, r.delivered, lost)
+		}
 	}
 
+	read, readArgs := r.reads()
+	wake, wakeArgs := r.wakes()
 	rows, err := tx.QueryContext(ctx, `
-		SELECT seq, body FROM feed_messages WHERE account = ? AND seq > ? AND `+inChats+` AND `+inDirection+`
+		SELECT seq, (`+wake+`), body FROM feed_messages WHERE account = ? AND seq > ? AND `+read+`
 		ORDER BY seq LIMIT ?`,
-		s.account, committed, chats, chats, direction, direction, limit+1)
+		append(append(append(wakeArgs, s.account, r.Committed), readArgs...), limit+1)...)
 	if err != nil {
 		return Batch{}, err
 	}
-	b := Batch{Cursor: committed, Gap: committed < pruned, Filter: filter}
 	for rows.Next() {
 		var it Item
 		var body string
-		if err := rows.Scan(&it.Seq, &body); err != nil {
+		if err := rows.Scan(&it.Seq, &it.Wakes, &body); err != nil {
 			rows.Close()
 			return Batch{}, err
 		}
-		if err := json.Unmarshal([]byte(body), &it.Message); err != nil {
+		if err := json.Unmarshal([]byte(body), &it.Record); err != nil {
 			rows.Close()
 			return Batch{}, err
 		}
@@ -394,47 +548,124 @@ func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int
 	if len(b.Items) > 0 {
 		b.Cursor = b.Items[len(b.Items)-1].Seq
 	}
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO feed_consumers (account, name, committed, delivered) VALUES (?, ?, ?, ?)
-		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered`,
-		s.account, consumer, committed, max(delivered, b.Cursor)); err != nil {
-		return Batch{}, err
+	if lost > 0 && !b.HasMore {
+		// Every row this consumer reads past committed is in this batch,
+		// so the cursor can step past the lost ones: acking it clears the
+		// loss even when nothing newer is buffered.
+		b.Cursor = max(b.Cursor, r.lostThrough)
 	}
 	if b.Items == nil {
 		b.Items = []Item{}
 	}
-	return b, tx.Commit()
+	return b, s.saveOffsets(ctx, tx, consumer, r.Committed, max(r.delivered, b.Cursor), lost)
 }
 
-// Prune drops messages older than cutoff and remembers the highest seq it
-// dropped, so a consumer behind it is told about the gap.
+// pending reads, after acknowledging up to ack in the reading only (fetch
+// saves it), what is pending for consumer. Like fetch it refuses an ack
+// ahead of the delivered cursor.
+func (s *Store) pending(ctx context.Context, consumer string, ack int64) (Pending, error) {
+	r, err := readConsumer(ctx, s.db.SQL, s.account, consumer)
+	if err != nil {
+		return Pending{}, err
+	}
+	if err := r.acknowledge(ack); err != nil {
+		return Pending{}, err
+	}
+	return r.pending(ctx, s.db.SQL, s.account, 0)
+}
+
+// saveOffsets stores a consumer's offsets and loss, and commits tx.
+func (s *Store) saveOffsets(ctx context.Context, tx *sql.Tx, consumer string, committed, delivered, lost int64) error {
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO feed_consumers (account, name, committed, delivered, lost, last_read) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT (account, name) DO UPDATE SET committed = excluded.committed, delivered = excluded.delivered,
+			lost = excluded.lost, last_read = excluded.last_read`,
+		s.account, consumer, committed, delivered, lost, s.now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Health is where a consumer stands, read without acknowledging or
+// fetching anything.
+type Health struct {
+	Filter
+	Cursor int64 `json:"cursor" jsonschema:"this consumer's acknowledged position; the filter applies to messages after it"`
+	// The counts are never left out, so none reads as 0.
+	Pending       int    `json:"pending" jsonschema:"messages waiting for the read filter: what get_new_messages without wait_seconds would return, over every batch"`
+	PendingWaking int    `json:"pending_waking" jsonschema:"how many of pending the wake filter lets end a wait"`
+	Lost          int64  `json:"lost" jsonschema:"messages this consumer would have read that expired before it acknowledged them; the next batch reports the same lost"`
+	LastRead      string `json:"last_read,omitempty" jsonschema:"when this consumer last called get_new_messages, local time with UTC offset; left out if never"`
+	DeadLetters   int    `json:"dead_letters" jsonschema:"messages of this account that could not be buffered, any chat"`
+}
+
+// health reads a consumer's health and whether it chose its chats. A
+// consumer without a row answers with the defaults and is not created.
+func (s *Store) health(ctx context.Context, consumer string) (Health, bool, error) {
+	tx, err := s.db.SQL.BeginTx(ctx, nil)
+	if err != nil {
+		return Health{}, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck // read only
+
+	r, err := readConsumer(ctx, tx, s.account, consumer)
+	if err != nil {
+		return Health{}, false, err
+	}
+	f, err := r.filter.filter()
+	if err != nil {
+		return Health{}, false, err
+	}
+	p, err := r.pending(ctx, tx, s.account, 0)
+	if err != nil {
+		return Health{}, false, err
+	}
+	h := Health{Filter: f, Cursor: r.Committed, Pending: p.Waking + p.Quiet, PendingWaking: p.Waking, Lost: p.Lost}
+	if r.lastRead > 0 {
+		h.LastRead = time.Unix(r.lastRead, 0).Format(time.RFC3339)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM feed_dead_letters WHERE account = ?`, s.account).
+		Scan(&h.DeadLetters); err != nil {
+		return Health{}, false, err
+	}
+	return h, r.chosen, nil
+}
+
+// lostOf selects, for the feed_consumers row being updated, the rows
+// about to be pruned that it would have read: past its cursor, in its
+// chats and direction. It takes the account and the cutoff.
+var lostOf = ` FROM feed_messages m WHERE m.account = ? AND m.date_unix < ?
+	AND m.seq > feed_consumers.committed
+	AND ` + inChatsOf(`feed_consumers.chat_ids`) + `
+	AND ` + inDirectionOf(`feed_consumers.direction`)
+
+// Prune drops messages older than cutoff. First it counts, for each
+// consumer, the dropped rows it would have read and had not acknowledged,
+// so its next batches report the loss. The ids are not kept.
 func (s *Store) Prune(ctx context.Context, cutoff time.Time) (int64, error) {
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
-	var top sql.NullInt64
-	if err := tx.QueryRowContext(ctx, `SELECT MAX(seq) FROM feed_messages WHERE account = ? AND date_unix < ?`,
-		s.account, cutoff.Unix()).Scan(&top); err != nil {
+	at := cutoff.Unix()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE feed_consumers SET
+			lost = lost + (SELECT COUNT(*)`+lostOf+`),
+			lost_through = MAX(lost_through, (SELECT COALESCE(MAX(m.seq), 0)`+lostOf+`))
+		WHERE account = ?`,
+		s.account, at, s.account, at, s.account); err != nil {
 		return 0, err
 	}
-	if !top.Valid {
-		return 0, nil
-	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM feed_messages WHERE account = ? AND date_unix < ?`, s.account, cutoff.Unix())
+	res, err := tx.ExecContext(ctx, `DELETE FROM feed_messages WHERE account = ? AND date_unix < ?`, s.account, at)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := s.counter(ctx, tx); err != nil {
-		return 0, err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE feed_counter SET pruned_through = MAX(pruned_through, ?) WHERE account = ?`,
-		top.Int64, s.account); err != nil {
-		return 0, err
-	}
 	n, _ := res.RowsAffected()
-	return n, tx.Commit()
+	if err := s.commit(tx, n > 0); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // DeadLetter records a message that could not be buffered, so the loss is

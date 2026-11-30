@@ -193,9 +193,16 @@ tool to the next:
   says retrying will not help.
 - **Media**: `media` names the attachment kind. `link_preview` is only the
   preview of a link in the text, not a file; stickers carry `sticker_emoji`.
+  `mentions` lists the users the text mentions (`id` and/or `username`).
+  Any file attachment (document, voice, audio, video, GIF, sticker) also
+  carries `file` (`name`, `mime_type`, `size`, `duration_seconds`) in every
+  message tool, the same values `get_media_info` reports; photos and text
+  messages have no `file`.
+  File names are sanitised like sender names.
   `send_message disable_link_preview=true` sends a link without a preview.
 - **Dates** are in the machine's local time zone with their UTC offset;
-  `get_me` returns the current local time.
+  `get_me` returns the current local time, and the server's start time
+  and uptime.
 - **Stale tool lists**: a client can keep an older server's tool
   definitions for the rest of a session, even after a reconnect (seen in
   Claude Code). `get_me`'s description names the version it came from and
@@ -238,7 +245,11 @@ chooses its chats with `set_feed_filter` (see Filters below).
 - **`seq` and `cursor`** are positions in the buffer, not message ids. One
   counter runs across all buffered chats, and an edit takes a new value, so
   a consumer sees gaps in `seq` all the time; only `gap: true` means messages
-  were lost (expired by retention before they were acknowledged).
+  were lost: retention dropped messages this consumer would have read (its
+  chats and direction) before it acknowledged them. `lost: n` says how many;
+  their ids are not kept. Both repeat until you ack that answer's `cursor`.
+  Expired messages of chats or directions a consumer does not read are no
+  loss for it, and a consumer created after a prune starts with none.
 - **Filters**: `set_feed_filter` sets what a consumer reads, and
   `get_new_messages` only reads and acknowledges. `chat_ids` narrows it to
   some of the watched chats (`[]` goes back to all of them); `direction` is
@@ -254,6 +265,62 @@ chooses its chats with `set_feed_filter` (see Filters below).
   `get_new_messages` answer shows it under `filter`. A field left out keeps
   its value. Filters only narrow: an agent cannot add a chat that
   `config.toml` does not watch.
+- **Wake filter**: `set_feed_filter` also sets what ends a wait. `wake` is
+  `all` (the default: every message the read filter lets through) or
+  `addressed`: the message mentions the account (`mentions_me`), replies to
+  one of its messages (`reply_to_me`), or is an incoming private-chat
+  message. Telegram marks nothing in Saved Messages as `out`, so there every
+  message wakes. `wake_from` lists sender ids (`from_id`) whose messages
+  always wake; `[]` clears it. Both are saved with the consumer, e.g.
+  `set_feed_filter(consumer="pos", wake="addressed", wake_from=[123456])`.
+  The wake filter never hides a message from a read:
+  - without `wait_seconds`, `get_new_messages` returns everything pending;
+  - with it, the call returns once a waking message is pending, and the
+    batch holds every pending message in order, the quiet ones before it
+    included as context;
+  - a wait that ends with no waking message returns no messages and
+    `pending: n`, the number of quiet messages waiting, and the cursor does
+    not move;
+  - every message carries `wakes: true|false`;
+  - a pending loss (`gap`, `lost`) ends a wait, or a settle, at once under
+    any wake filter: a loss must reach the agent even when nothing wakes.
+
+  Acknowledging a batch moves the cursor past its quiet messages too.
+  `telegram-mcp watch` follows the same wake filter.
+- **Settle**: people often write three to five short messages in a row.
+  With `settle_seconds` as well as `wait_seconds`, the call does not return
+  at the first waking message: it keeps collecting until no new message of
+  the consumer's chats (its read filter), waking or quiet, has arrived for
+  `settle_seconds`, then returns the whole burst as one batch, e.g.
+  `get_new_messages(consumer="pos", wait_seconds=45, settle_seconds=5)`.
+  - the settle starts at the first waking message, at once if one is
+    already pending, and every later message restarts it;
+  - the call still returns by the end of `wait_seconds`, so a chat that
+    never goes quiet cannot hold the batch back; `settle_seconds` is capped
+    by the wait, which stays capped at 45;
+  - with no waking message the wait ends with `pending`, as above;
+  - `settle_seconds` without `wait_seconds` is refused with an error, since
+    there is no wait to settle within;
+  - the ack is saved when the batch is returned, so a cancelled settling
+    call acknowledges nothing.
+- **Health**: `set_feed_filter(consumer="pos")`, with only a name, changes
+  nothing and acknowledges nothing; it answers with the filter, the
+  `cursor`, and:
+  - `pending`: messages waiting for the read filter, over every batch
+    (unlike the `pending` of a wait that ended quiet, which counts only
+    quiet ones);
+  - `pending_waking`: how many of those the wake filter lets end a wait;
+  - `lost`: the `lost` the next batch will report;
+  - `last_read`: when the consumer last called `get_new_messages`, left
+    out if never; a health read does not move it;
+  - `dead_letters`: messages of the account, any chat, that could not be
+    buffered (see No lost updates below).
+
+  A consumer that does not exist yet is not created by it and answers as
+  a new one would read: cursor and `lost` 0, `pending` everything
+  buffered. `get_me` reports the server's `started` time and
+  `uptime_seconds`, so an agent can tell that the server restarted under
+  it and check its consumer this way.
 - **A filter change applies after the acknowledged cursor.** One cursor
   serves all chats and both directions, so messages the old filter skipped
   before it never come back; `list_messages` still has them.
@@ -261,18 +328,41 @@ chooses its chats with `set_feed_filter` (see Filters below).
   release as a deprecated alias. A session still holding the old tool list
   gets an error naming the field; use `set_feed_filter(chat_ids=…)`.
 - **Edits** replace the buffered message and deliver it again, with the same
-  `id` and `edited: true`; **deletes** remove it. `out: true` marks the
+  `id` and `edited: true`, at a new position in the feed. When the
+  earlier version is still in the buffer, the edit also carries
+  `previous_text`: the text before the edit, cut to 500 characters and
+  sanitised like message text (no diff is computed). An edit of a message
+  the buffer never held, and every new message, has no `previous_text`.
+  The who-it-is-for fields below are worked out again for the edited text.
+  **Deletes** remove the message. `out: true` marks the
   account's own messages, except in Saved Messages (see above). A message
   this server sends with `send_message` into another private chat can be
   missing: Telegram answers that call with the new id only, not the
   message. In Saved Messages they do arrive.
+- **Who a message is for**: every feed message carries `mentions_me`
+  (Telegram marks it as mentioning the account, or it names the account's
+  id or username) and `reply_to_me` (the replied-to message is the
+  account's own). `addressed_to` lists the mentioned users plus the author
+  of the replied-to message; in a private chat every incoming message
+  lists the account. A reply carries `reply` with the target's `id`,
+  `from_id`, `from_name`, `media` and the first 200 characters of its
+  `text`, photos and documents included. The target is looked up in the
+  buffer first; when it is not there, the server fetches it from Telegram
+  once (2-second timeout, remembered for later replies to it). A fetch
+  that fails, times out or meets a flood wait is not retried or waited
+  out; after a timeout or flood wait no target is fetched for 30 seconds,
+  and a target whose fetch failed is not tried again for a minute.
+  Then `reply` holds only its `id` and `reply_to_me` is false. A message in a forum topic is not a reply unless
+  it replies inside the topic. Messages buffered by an older version read
+  as not addressed.
 - **Topic filters fail closed**: a message whose forum topic cannot be told
   is not buffered.
 - **No lost updates**: gotd's update state lives in the same SQLite database
   and Telegram redelivers what came while the server was off. The handler
   never reports an error to gotd (which would still advance pts): a write is
   retried, then recorded in `feed_dead_letters`, and if even that fails the
-  server stops before that update's pts is saved.
+  server stops before that update's pts is saved. Health's `dead_letters`
+  counts those records.
 - Watching is read-only. Messages in the buffer are written by others:
   agents should not act on them without the user.
 
@@ -287,23 +377,73 @@ telegram-mcp watch --consumer default
 ```
 
 ```json
-{"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1}
+{"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1,"quiet":3}
 ```
 
-- Only messages the consumer's filter lets through are announced: its
-  `chat_ids` (all watched chats if it has none) and `direction`, so a
-  consumer set to `in` is not woken by the account's own messages.
-- One line per chat with new or edited messages: ids only, never message
-  text, so nothing private ends up in notifications or logs. `first_id` and
-  `last_id` are Telegram message ids, not `get_new_messages` cursors. An
-  edit is announced like a new message; `edits` says how many of `count`
-  are edits, so a batch with `edits` equal to `count` holds nothing new. The agent then calls
+- `watch` asks the same query as `get_new_messages`, so a chat line always means
+  the next read holds a waking message. Only messages the consumer's read
+  filter lets through count: its `chat_ids` (all watched chats if it has
+  none) and `direction`, so a consumer set to `in` is not woken by the
+  account's own messages. Only messages its wake filter wakes on are
+  announced: with `wake: "addressed"`, a conversation between other people
+  prints nothing, and a mention prints one line.
+- One line per chat with new or edited waking messages: ids only, never
+  message text, so nothing private ends up in notifications or logs.
+  `first_id` and `last_id` are the Telegram message ids of the first and
+  last waking message, not `get_new_messages` cursors; `count` is how many
+  wake. An edit is announced like a new message; `edits` says how many of
+  `count` are edits, so a batch with `edits` equal to `count` holds nothing
+  new. `quiet` is how many of the chat's messages the next read also holds
+  that do not wake (always 0 with `wake: "all"`). The agent then calls
   `get_new_messages(consumer, ack_cursor)` to read and acknowledge.
+- **Loss**: when messages the consumer would have read expired before it
+  acknowledged them, `watch` prints `{"lost":3}`, ahead of any chat line,
+  whatever the wake filter: the next `get_new_messages` answers at once
+  with `gap: true` and the same `lost`. The line comes once when a loss
+  appears or grows; the 5-minute reminder (below) does not repeat it, as
+  the batch it leads to reports the loss anyway. After an ack past the
+  loss, a new loss prints again. A loss ends a settle at
+  once, as it ends a `settle_seconds` wait.
+- A filter change with `set_feed_filter` applies to a running `watch` at
+  once; switching to `wake: "all"` announces quiet messages already pending.
+- **Settle**: `--settle 30s` wakes the agent once per burst instead of once
+  per message. After the first waking message, `watch` waits until no
+  message of the consumer's chats (its read filter), waking or quiet, has
+  arrived for 30s, then prints the burst's lines. The rule is the one of
+  `settle_seconds`: it starts at the first waking message, also one already
+  pending when `watch` starts, and every later message restarts it.
+  `--max-wait` (default `120s`) caps the hold from the first waking message,
+  so a chat that never goes quiet still prints by then. `watch` has no tool
+  time limit, so it can settle for longer than `get_new_messages` (20 to 60
+  seconds works well for group chats). The default `--settle 0` prints at
+  once, as before. A negative `--settle`, a `--max-wait` of 0 or less, a
+  `--settle` longer than `--max-wait`, or a value without a unit (`30`
+  instead of `30s`) is refused with an error.
+  The loop for a group then is:
+
+  ```text
+  telegram-mcp watch --consumer pos --settle 30s --max-wait 2m   # in a monitor
+  on each line: get_new_messages(consumer="pos", ack_cursor=<previous cursor>)
+                handle the batch, keep its cursor for the next call
+  ```
+
+  One `get_new_messages` per burst reads and acknowledges at once; it needs
+  no `wait_seconds` or `settle_seconds` of its own, as `watch` already
+  waited for the burst to end.
 - It never writes and never acknowledges; delivery guarantees stay with the
-  consumer's server-side offset. Messages left unacknowledged for 5
+  consumer's server-side offset. Waking messages left unacknowledged for 5
   minutes are announced again in the same format, so an
-  agent that died mid-batch is woken again; unacknowledged messages from
-  before `watch` started are announced at once.
+  agent that died mid-batch is woken again; quiet messages alone, or a
+  loss line, never are.
+  The 5 minutes count from the printed line, not from a settle, and a
+  reminder is not settled again; one that falls due while a new burst
+  settles comes with that burst's line.
+  Unacknowledged waking messages from before `watch` started are announced
+  at once.
+- It reads databases written by an older server, without the chat filter,
+  direction, chats-chosen, loss or wake columns: what is missing reads as
+  the default (every chat, both directions, chats chosen, no loss, every
+  message wakes), and what exists is read.
 - It reads the database read-only next to the running server, without the
   profile lock, and holds no read transaction between checks, so the
   server's WAL checkpoints are never blocked. It checks `PRAGMA
@@ -313,7 +453,7 @@ telegram-mcp watch --consumer default
   Ctrl-C, `SIGTERM` or `SIGALRM`.
 - A monitor with a time limit (Claude Code's Monitor has one) ends `watch`;
   the agent has to start it again. Nothing is missed in between: a new
-  `watch` announces every message the consumer has not acknowledged.
+  `watch` announces every waking message the consumer has not acknowledged.
 
 ## Safety settings
 
@@ -338,7 +478,9 @@ max_upload_mb = 50                       # per send_file file
   `delete_messages` first checks that every ID belongs to the chat you named
   and refuses otherwise.
 - Every write is appended to `~/.local/state/telegram-mcp/audit.log` (tool, chat,
-  message IDs, error) without message text.
+  message IDs, error) without message text. A `send_file` line also has the
+  file's path (or, for inline content, its `file_name`) and size, never its
+  content.
 - `download_media` writes only inside `allowed_roots` (symlinks resolved, `..`
   rejected), reduces file names to one safe component, never overwrites an
   existing file, and checks the size before, during and after the download.
@@ -364,6 +506,14 @@ max_upload_mb = 50                       # per send_file file
   minutes after it was sent. One audit line per send, when it ends.
   `telegram-mcp send` uses the server's full socket and is refused when the
   server runs `read_only` (it has no `send_file` then).
+- `send_file` can also send text the agent already holds: `content` and
+  `file_name` in place of `path` (exactly one of `path` and `content`).
+  Nothing is read from disk, so `allowed_roots` does not apply to it; the
+  content must be valid UTF-8 and at most 1 MB (and within
+  `max_upload_mb`), and `file_name` is cut to its base name. The allowlist,
+  `read_only`, the idempotency key and the audit log apply as for a file
+  from disk. There is deliberately no per-call extra root: the caller could
+  widen its own sandbox with it.
 - `view_photo` shows the model a copy scaled to at most 1280 px (5 MB cap).
 - On macOS, `~/Downloads` (the default root), `~/Documents` and `~/Desktop`
   need Files and Folders permission for the app that runs `telegram-mcp`.
@@ -377,9 +527,13 @@ max_upload_mb = 50                       # per send_file file
   read: `get_new_messages` refuses, before any message reaches the agent,
   until `set_feed_filter` sets `chat_ids` (`[]` chooses every chat on
   purpose). An agent started for one group does not get every private chat
-  by default. Consumers that existed before this rule keep reading as they
-  did. `watch` cannot tell and still announces such a consumer's chats, ids
-  only; the agent then gets the refusal.
+  by default. Its health answer (`set_feed_filter` with only its name)
+  shows zero for `pending`, `pending_waking`, `lost` and `dead_letters`
+  until then, so the counts cannot tell it about other chats either.
+  Consumers that existed before this rule keep reading as they
+  did. `telegram-mcp watch` reads `watch_all` from the same `config.toml`
+  and prints nothing for such a consumer, not even a loss, until it
+  chooses its chats.
 
 ## Where files live
 

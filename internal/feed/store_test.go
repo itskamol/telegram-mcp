@@ -31,11 +31,17 @@ func msg(chat int64, id, editDate int, text string) tele.Message {
 
 func put(t *testing.T, s *Store, kind string, m tele.Message) bool {
 	t.Helper()
-	changed, err := s.Upsert(context.Background(), kind, 0, m, int(time.Now().Unix()))
+	changed, err := s.UpsertRecord(context.Background(), kind, 0, Record{Message: m}, int(time.Now().Unix()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return changed
+}
+
+// readNow acknowledges up to ack and reads a batch as get_new_messages
+// without a wait does, outside watch_all.
+func readNow(s *Store, ctx context.Context, consumer string, ack int64, limit int) (Batch, error) {
+	return NewConsumers(s, Scope{}, SystemClock).Next(ctx, consumer, Request{Ack: ack, Limit: limit})
 }
 
 func seqOf(t *testing.T, s *Store, chat int64, id int) int64 {
@@ -88,15 +94,15 @@ func TestDeletedMessageSeqIsNeverReused(t *testing.T) {
 	ctx := context.Background()
 	put(t, s, storage.KindChannel, msg(group, 1, 0, "a"))
 	put(t, s, storage.KindChannel, msg(group, 2, 0, "b"))
-	b, _ := s.Fetch(ctx, "c", 0, 10)
-	if _, err := s.Fetch(ctx, "c", b.Cursor, 10); err != nil { // ack both
+	b, _ := readNow(s, ctx, "c", 0, 10)
+	if _, err := readNow(s, ctx, "c", b.Cursor, 10); err != nil { // ack both
 		t.Fatal(err)
 	}
 	if _, err := s.DeleteChannel(ctx, group, []int{2}); err != nil { // the max seq goes away
 		t.Fatal(err)
 	}
 	put(t, s, storage.KindChannel, msg(group, 3, 0, "c"))
-	got, _ := s.Fetch(ctx, "c", 0, 10)
+	got, _ := readNow(s, ctx, "c", 0, 10)
 	if len(got.Items) != 1 || got.Items[0].ID != 3 {
 		t.Fatalf("new message after deleting the newest one was not delivered: %+v", got.Items)
 	}
@@ -109,32 +115,32 @@ func TestFetchAtLeastOnce(t *testing.T) {
 		put(t, s, storage.KindChannel, msg(group, i, 0, "m"))
 	}
 
-	b1, err := s.Fetch(ctx, "digest", 0, 3)
+	b1, err := readNow(s, ctx, "digest", 0, 3)
 	if err != nil || len(b1.Items) != 3 || !b1.HasMore {
 		t.Fatalf("first batch: %+v %v", b1, err)
 	}
 	// The agent crashed before processing: a new session calls without ack
 	// and must get the very same batch again.
-	again, _ := s.Fetch(ctx, "digest", 0, 3)
+	again, _ := readNow(s, ctx, "digest", 0, 3)
 	if again.Cursor != b1.Cursor || again.Items[0].Seq != b1.Items[0].Seq {
 		t.Fatalf("unacknowledged batch not redelivered: %+v", again)
 	}
 	// Processed: ack with the cursor and get the rest.
-	b2, _ := s.Fetch(ctx, "digest", b1.Cursor, 3)
+	b2, _ := readNow(s, ctx, "digest", b1.Cursor, 3)
 	if len(b2.Items) != 2 || b2.HasMore || b2.Items[0].ID != 4 {
 		t.Fatalf("second batch: %+v", b2)
 	}
 	// Acks never move backwards.
-	b3, _ := s.Fetch(ctx, "digest", 1, 3)
+	b3, _ := readNow(s, ctx, "digest", 1, 3)
 	if len(b3.Items) != 2 || b3.Items[0].ID != 4 {
 		t.Fatalf("stale ack rewound the consumer: %+v", b3)
 	}
 	// Acknowledging something never delivered is refused.
-	if _, err := s.Fetch(ctx, "digest", 999, 3); !errors.Is(err, ErrAckAhead) {
+	if _, err := readNow(s, ctx, "digest", 999, 3); !errors.Is(err, ErrAckAhead) {
 		t.Fatalf("ack ahead: %v", err)
 	}
 	// Consumers are independent.
-	other, _ := s.Fetch(ctx, "mentions", 0, 10)
+	other, _ := readNow(s, ctx, "mentions", 0, 10)
 	if len(other.Items) != 5 {
 		t.Fatalf("second consumer saw %d", len(other.Items))
 	}
@@ -149,30 +155,9 @@ func TestDeleteNonChannelSparesSupergroups(t *testing.T) {
 	if _, err := s.DeleteNonChannel(ctx, []int{42}); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := s.Fetch(ctx, "c", 0, 10)
+	b, _ := readNow(s, ctx, "c", 0, 10)
 	if len(b.Items) != 1 || b.Items[0].ChatID != group {
 		t.Fatalf("delete of private message 42 hit the supergroup: %+v", b.Items)
-	}
-}
-
-func TestPruneReportsGap(t *testing.T) {
-	s := newStore(t)
-	ctx := context.Background()
-	old := int(time.Now().Add(-10 * 24 * time.Hour).Unix())
-	if _, err := s.Upsert(ctx, storage.KindChannel, 0, msg(group, 1, 0, "old"), old); err != nil {
-		t.Fatal(err)
-	}
-	put(t, s, storage.KindChannel, msg(group, 2, 0, "new"))
-	if n, err := s.Prune(ctx, time.Now().Add(-7*24*time.Hour)); err != nil || n != 1 {
-		t.Fatalf("prune: %d %v", n, err)
-	}
-	b, _ := s.Fetch(ctx, "late", 0, 10)
-	if !b.Gap || len(b.Items) != 1 {
-		t.Fatalf("consumer behind retention: %+v", b)
-	}
-	b, _ = s.Fetch(ctx, "late", b.Cursor, 10)
-	if b.Gap {
-		t.Error("gap reported after catching up")
 	}
 }
 
@@ -184,28 +169,28 @@ func TestConsumerChats(t *testing.T) {
 	put(t, s, storage.KindChannel, msg(other, 2, 0, "b"))
 	put(t, s, storage.KindChannel, msg(group, 3, 0, "c"))
 
-	if _, _, err := s.SetFilter(ctx, "pos", &[]int64{group}, ""); err != nil {
+	if _, _, err := s.SetFilter(ctx, "pos", FilterChange{Chats: &[]int64{group}}); err != nil {
 		t.Fatal(err)
 	}
-	b, err := s.Fetch(ctx, "pos", 0, 10)
+	b, err := readNow(s, ctx, "pos", 0, 10)
 	if err != nil || len(b.Items) != 2 || b.Items[0].ID != 1 || b.Items[1].ID != 3 {
 		t.Fatalf("filtered batch: %+v %v", b, err)
 	}
 	// The filter is remembered and keeps the offset.
-	b, _ = s.Fetch(ctx, "pos", b.Cursor, 10)
+	b, _ = readNow(s, ctx, "pos", b.Cursor, 10)
 	if len(b.Items) != 0 {
 		t.Fatalf("after ack: %+v", b.Items)
 	}
 	// Other consumers still read everything.
-	if all, _ := s.Fetch(ctx, "all", 0, 10); len(all.Items) != 3 {
+	if all, _ := readNow(s, ctx, "all", 0, 10); len(all.Items) != 3 {
 		t.Fatalf("unfiltered consumer saw %d", len(all.Items))
 	}
 	// Back to all chats: nothing before the acknowledged offset returns.
-	if _, _, err := s.SetFilter(ctx, "pos", &[]int64{}, ""); err != nil {
+	if _, _, err := s.SetFilter(ctx, "pos", FilterChange{Chats: &[]int64{}}); err != nil {
 		t.Fatal(err)
 	}
 	put(t, s, storage.KindChannel, msg(other, 4, 0, "d"))
-	b, _ = s.Fetch(ctx, "pos", 0, 10)
+	b, _ = readNow(s, ctx, "pos", 0, 10)
 	if len(b.Items) != 1 || b.Items[0].ID != 4 {
 		t.Fatalf("after clearing the filter: %+v", b.Items)
 	}
@@ -263,10 +248,10 @@ func TestChatsChosen(t *testing.T) {
 	if chosen() {
 		t.Fatal("a consumer that does not exist has chosen")
 	}
-	if _, _, err := s.SetFilter(ctx, "new", nil, DirectionIn); err != nil || chosen() {
+	if _, _, err := s.SetFilter(ctx, "new", FilterChange{Direction: DirectionIn}); err != nil || chosen() {
 		t.Fatalf("a direction alone counts as a choice of chats: %v", err)
 	}
-	if _, _, err := s.SetFilter(ctx, "new", &[]int64{}, ""); err != nil || !chosen() {
+	if _, _, err := s.SetFilter(ctx, "new", FilterChange{Chats: &[]int64{}}); err != nil || !chosen() {
 		t.Fatalf("chat_ids=[] (every chat, on purpose) is not a choice: %v", err)
 	}
 }
@@ -280,34 +265,34 @@ func TestConsumerDirection(t *testing.T) {
 	put(t, s, storage.KindChannel, own)
 	put(t, s, storage.KindChannel, msg(group, 3, 0, "in"))
 
-	f, _, err := s.SetFilter(ctx, "bot", nil, DirectionIn)
+	f, _, err := s.SetFilter(ctx, "bot", FilterChange{Direction: DirectionIn})
 	if err != nil || f.Direction != DirectionIn || len(f.ChatIDs) != 0 {
 		t.Fatalf("set direction: %+v %v", f, err)
 	}
-	b, err := s.Fetch(ctx, "bot", 0, 10)
+	b, err := readNow(s, ctx, "bot", 0, 10)
 	if err != nil || len(b.Items) != 2 || b.Items[0].ID != 1 || b.Items[1].ID != 3 || b.Filter.Direction != DirectionIn {
 		t.Fatalf("incoming batch: %+v %v", b, err)
 	}
 	// Changing the chats keeps the direction, and the other way round.
-	if f, _, _ = s.SetFilter(ctx, "bot", &[]int64{group}, ""); f.Direction != DirectionIn {
+	if f, _, _ = s.SetFilter(ctx, "bot", FilterChange{Chats: &[]int64{group}}); f.Direction != DirectionIn {
 		t.Fatalf("chat change reset direction: %+v", f)
 	}
-	f, committed, err := s.SetFilter(ctx, "bot", nil, DirectionBoth)
+	f, committed, err := s.SetFilter(ctx, "bot", FilterChange{Direction: DirectionBoth})
 	if err != nil || len(f.ChatIDs) != 1 || committed != 0 {
 		t.Fatalf("direction change: %+v %d %v", f, committed, err)
 	}
 	// Widening applies after the acknowledged offset only: the own message
 	// skipped before cursor 3 does not come back; a new one does.
-	b, _ = s.Fetch(ctx, "bot", b.Cursor, 10)
+	b, _ = readNow(s, ctx, "bot", b.Cursor, 10)
 	if len(b.Items) != 0 {
 		t.Fatalf("acknowledged messages came back: %+v", b.Items)
 	}
 	own.ID = 4
 	put(t, s, storage.KindChannel, own)
-	if b, _ = s.Fetch(ctx, "bot", 0, 10); len(b.Items) != 1 || b.Items[0].ID != 4 || !b.Items[0].Out {
+	if b, _ = readNow(s, ctx, "bot", 0, 10); len(b.Items) != 1 || b.Items[0].ID != 4 || !b.Items[0].Out {
 		t.Fatalf("after widening: %+v", b.Items)
 	}
-	if _, _, err := s.SetFilter(ctx, "bot", nil, "incoming"); err == nil {
+	if _, _, err := s.SetFilter(ctx, "bot", FilterChange{Direction: "incoming"}); err == nil {
 		t.Error("unknown direction accepted")
 	}
 }
@@ -348,5 +333,74 @@ func TestStoreFillsOutForOldMessages(t *testing.T) {
 	}
 	if got[1] != 1 || got[2] != 0 {
 		t.Fatalf("out after migration: %v", got)
+	}
+}
+
+func woke(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// Every mutation that changes the buffer wakes waiters by itself, so no
+// caller can forget to; one that changes nothing wakes nobody.
+func TestMutationsWakeWaiters(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	ready := s.Changed()
+	put(t, s, storage.KindChannel, msg(group, 1, 0, "a"))
+	if !woke(ready) {
+		t.Fatal("insert did not wake waiters")
+	}
+	ready = s.Changed()
+	put(t, s, storage.KindChannel, msg(group, 1, 0, "a"))
+	if woke(ready) {
+		t.Fatal("redelivery woke waiters")
+	}
+	put(t, s, storage.KindChannel, msg(group, 1, 5, "b"))
+	if !woke(ready) {
+		t.Fatal("edit did not wake waiters")
+	}
+
+	ready = s.Changed()
+	if _, err := s.DeleteChannel(ctx, group, []int{99}); err != nil {
+		t.Fatal(err)
+	}
+	if woke(ready) {
+		t.Fatal("deleting nothing woke waiters")
+	}
+	if _, err := s.DeleteChannel(ctx, group, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if !woke(ready) {
+		t.Fatal("delete did not wake waiters")
+	}
+
+	put(t, s, storage.KindUser, msg(5, 2, 0, "c"))
+	ready = s.Changed()
+	if _, err := s.DeleteNonChannel(ctx, []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	if !woke(ready) {
+		t.Fatal("non-channel delete did not wake waiters")
+	}
+
+	put(t, s, storage.KindUser, msg(5, 3, 0, "d"))
+	ready = s.Changed()
+	if n, err := s.Prune(ctx, time.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	if woke(ready) {
+		t.Fatal("pruning nothing woke waiters")
+	}
+	if n, err := s.Prune(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if !woke(ready) {
+		t.Fatal("prune did not wake waiters")
 	}
 }

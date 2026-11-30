@@ -202,17 +202,16 @@ func TestOwnDeletesLeaveTheBuffer(t *testing.T) {
 		chat int64
 		id   int
 	}{{storage.KindChannel, group, 187}, {storage.KindChannel, group, 188}, {storage.KindUser, 5, 187}} {
-		if _, err := store.Upsert(ctx, m.kind, 0, tele.Message{ChatID: m.chat, ID: m.id}, now); err != nil {
+		if _, err := store.UpsertRecord(ctx, m.kind, 0, feed.Record{Message: tele.Message{ChatID: m.chat, ID: m.id}}, now); err != nil {
 			t.Fatal(err)
 		}
 	}
-	notify := feed.NewNotifier()
-	ready := notify.Ready()
-	s := &Server{feed: &Feed{Store: store, Notify: notify}}
+	ready := store.Changed()
+	s := &Server{feed: &Feed{Store: store}}
 	if err := s.forgetDeleted(ctx, tele.Resolved{Kind: storage.KindChannel, Marked: group}, []int{187}); err != nil {
 		t.Fatal(err)
 	}
-	b, _ := store.Fetch(ctx, "c", 0, 10)
+	b, _ := feed.NewConsumers(store, feed.Scope{}, feed.SystemClock).Next(ctx, "c", feed.Request{Limit: 10})
 	left := map[string]bool{}
 	for _, it := range b.Items {
 		left[fmt.Sprintf("%d/%d", it.ChatID, it.ID)] = true
@@ -249,6 +248,11 @@ func TestFeedChatIDsIsTypedArray(t *testing.T) {
 
 func newFeed(t *testing.T) *Feed {
 	t.Helper()
+	return scopedFeed(t, feed.Scope{})
+}
+
+func scopedFeed(t *testing.T, scope feed.Scope) *Feed {
+	t.Helper()
 	db, err := storage.Open(filepath.Join(t.TempDir(), "f.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -258,7 +262,7 @@ func newFeed(t *testing.T) *Feed {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &Feed{Store: store, Notify: feed.NewNotifier()}
+	return &Feed{Store: store, Consumers: feed.NewConsumers(store, scope, feed.SystemClock)}
 }
 
 // set_feed_filter only writes the local buffer's consumer table, like
@@ -346,6 +350,25 @@ func TestGetMeExposesVersion(t *testing.T) {
 	}
 }
 
+// get_me's uptime lets an agent tell that the server restarted under it.
+func TestGetMeReportsUptime(t *testing.T) {
+	desc := toolNames(t, connect(t, Policy{MaxDelete: 20}))["get_me"].Description
+	if !strings.Contains(desc, "uptime") {
+		t.Errorf("get_me description does not mention uptime: %q", desc)
+	}
+	start := time.Now().Add(-90 * time.Second)
+	s := &Server{svc: &tele.Service{SelfID: 1, Me: tele.Me{Name: "K"}}, started: start}
+	_, out, err := s.getMe(context.Background(), nil, noInput{})
+	if err != nil || out.UptimeSeconds < 90 || out.UptimeSeconds > 100 || out.Started != start.Format(time.RFC3339) {
+		t.Errorf("get_me answer: %+v %v, want uptime about 90 s", out, err)
+	}
+	// A server built without a start time reports the process's.
+	s.started = time.Time{}
+	if _, out, _ = s.getMe(context.Background(), nil, noInput{}); out.Started == "" || out.UptimeSeconds < 0 || out.UptimeSeconds > 3600 {
+		t.Errorf("without a start time: %+v", out)
+	}
+}
+
 // Editing a message to the text it already has is what a retry after a
 // timeout does; Telegram answers MESSAGE_NOT_MODIFIED, which is success.
 func TestEditToSameTextSucceeds(t *testing.T) {
@@ -354,13 +377,14 @@ func TestEditToSameTextSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer log.Close()
-	inv := &teletest.Invoker{Err: tgerr.New(400, "MESSAGE_NOT_MODIFIED")}
-	s := &Server{svc: &tele.Service{API: tg.NewClient(inv), SelfID: 1}, audit: log}
+	fake := teletest.New(&tg.User{ID: 1, Self: true})
+	fake.Fail(tg.MessagesEditMessageRequestTypeID, tgerr.New(400, "MESSAGE_NOT_MODIFIED"))
+	s := &Server{svc: &tele.Service{API: tg.NewClient(fake), SelfID: 1}, audit: log}
 	in := editMessageIn{Chat: "me", MessageID: 5, Text: "same"}
 	if _, out, err := s.editMessage(context.Background(), nil, in); err != nil || !out.OK || !out.Unchanged {
 		t.Fatalf("same text: %+v %v", out, err)
 	}
-	inv.Err = tgerr.New(400, "MESSAGE_AUTHOR_REQUIRED")
+	fake.Fail(tg.MessagesEditMessageRequestTypeID, tgerr.New(400, "MESSAGE_AUTHOR_REQUIRED"))
 	if _, out, err := s.editMessage(context.Background(), nil, in); err == nil {
 		t.Fatalf("other errors must still fail: %+v", out)
 	}
@@ -369,8 +393,7 @@ func TestEditToSameTextSucceeds(t *testing.T) {
 // With watch_all a new consumer would read every chat of the account, so
 // it must choose its chats before the first message reaches the agent.
 func TestWatchAllNeedsAChoice(t *testing.T) {
-	fd := newFeed(t)
-	fd.Scope = feed.Scope{All: true}
+	fd := scopedFeed(t, feed.Scope{All: true})
 	cs := connectFeed(t, Policy{MaxDelete: 20}, fd)
 	call := func(tool string, args map[string]any) (bool, string) {
 		t.Helper()

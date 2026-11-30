@@ -11,7 +11,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -226,9 +225,15 @@ const maxCaptionLen = 1024
 // maxPhotoSize is the largest file Telegram accepts as a compressed photo.
 const maxPhotoSize = 10 << 20
 
+// maxInlineContent caps send_file's content: text an agent holds, not a
+// way to send big data past allowed_roots.
+const maxInlineContent = 1 << 20
+
 type sendFileIn struct {
 	Chat           ChatRef `json:"chat" jsonschema:"chat id from list_chats (number or string), @username, or me"`
-	Path           string  `json:"path" jsonschema:"file inside the allowed directories; a relative path is inside the first one"`
+	Path           string  `json:"path,omitempty" jsonschema:"file inside the allowed directories; a relative path is inside the first one. Give path or content, not both"`
+	Content        string  `json:"content,omitempty" jsonschema:"text to send as a file instead of a path: UTF-8, at most 1 MB; needs file_name"`
+	FileName       string  `json:"file_name,omitempty" jsonschema:"name of the file made from content, e.g. report.csv; directories are dropped"`
 	Caption        string  `json:"caption,omitempty" jsonschema:"optional caption, up to 1024 characters after formatting"`
 	ParseMode      string  `json:"parse_mode,omitempty" jsonschema:"plain (default), markdown or html, for the caption"`
 	AsDocument     bool    `json:"as_document,omitempty" jsonschema:"send images as files instead of compressed photos"`
@@ -239,25 +244,87 @@ type sendFileIn struct {
 
 func (in sendFileIn) idempotencyKey() string { return in.IdempotencyKey }
 
+// uploadSource is what send_file sends: a name, a size and the bytes,
+// from a file on disk or from inline content.
+type uploadSource struct {
+	name  string
+	size  int64
+	body  io.Reader
+	at    io.ReaderAt // the same bytes, for MIME sniffing
+	text  bool        // inline content: always a document, never a photo
+	audit audit.Entry // what the audit line says about the file
+	close func() error
+	path  string // the real path on disk; empty for inline content
+	ident string // what makes these bytes this upload, for the job key
+}
+
+// diskSource opens path through the path guard, the guard against
+// exfiltration.
+func diskSource(roots []string, path string) (uploadSource, error) {
+	f, fi, err := fsguard.OpenFile(roots, path)
+	if err != nil {
+		return uploadSource{}, err
+	}
+	return uploadSource{name: fi.Name(), size: fi.Size(), body: f, at: f, close: f.Close,
+		audit: audit.Entry{Path: f.Name(), Size: fi.Size()}, path: f.Name(),
+		ident: fmt.Sprintf("path\x00%s\x00%d\x00%d", f.Name(), fi.Size(), fi.ModTime().UnixNano())}, nil
+}
+
+// inlineSource makes a file of content. Nothing is read from disk, so
+// allowed_roots does not apply.
+func inlineSource(content, fileName string) (uploadSource, error) {
+	if fileName == "" {
+		return uploadSource{}, errors.New("file_name is required with content")
+	}
+	name := filepath.Base(strings.ReplaceAll(fileName, `\`, "/"))
+	if name = strings.TrimSpace(name); name == "" || name == "." || name == ".." || name == "/" {
+		return uploadSource{}, fmt.Errorf("file_name %q has no name left once directories are dropped", fileName)
+	}
+	if len(content) > maxInlineContent {
+		return uploadSource{}, fmt.Errorf("content is %d bytes, over the 1 MB limit for inline content; write it to a file under allowed_roots and send the path", len(content))
+	}
+	if !utf8.ValidString(content) {
+		return uploadSource{}, errors.New("content is not valid UTF-8; inline content must be text")
+	}
+	size := int64(len(content))
+	r := strings.NewReader(content)
+	sum := sha256.Sum256([]byte(content))
+	return uploadSource{name: name, size: size, body: r, at: r, text: true, close: func() error { return nil },
+		audit: audit.Entry{FileName: name, Size: size},
+		ident: "content\x00" + name + "\x00" + hex.EncodeToString(sum[:])}, nil
+}
+
 func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFileIn) (*mcp.CallToolResult, sentOut, error) {
-	// The file check comes first: it is the guard against exfiltration. It
-	// runs on every call, so a path that is no longer allowed is refused
-	// before any job is looked up. The job sends the file opened here.
-	f, fi, err := fsguard.OpenFile(s.policy.AllowedRoots, in.Path)
+	// The source check comes first: for a path it is the guard against
+	// exfiltration. It runs on every call, so a path that is no longer
+	// allowed is refused before any job is looked up. The job sends the
+	// bytes opened here.
+	var src uploadSource
+	var err error
+	switch {
+	case in.Path != "" && in.Content != "":
+		return nil, sentOut{}, errors.New("give path or content, not both")
+	case in.Path != "":
+		src, err = diskSource(s.policy.AllowedRoots, in.Path)
+	case in.Content != "":
+		src, err = inlineSource(in.Content, in.FileName)
+	default:
+		return nil, sentOut{}, errors.New("path or content is required")
+	}
 	if err != nil {
 		return nil, sentOut{}, err
 	}
 	handedOver := false
 	defer func() {
 		if !handedOver {
-			f.Close()
+			src.close()
 		}
 	}()
-	if fi.Size() == 0 {
+	if src.size == 0 {
 		return nil, sentOut{}, errors.New("file is empty")
 	}
-	if fi.Size() > s.policy.MaxUpload {
-		return nil, sentOut{}, fmt.Errorf("file is %d MB; max_upload_mb allows %d MB", fi.Size()>>20, s.policy.MaxUpload>>20)
+	if src.size > s.policy.MaxUpload {
+		return nil, sentOut{}, fmt.Errorf("file is %d MB; max_upload_mb allows %d MB", src.size>>20, s.policy.MaxUpload>>20)
 	}
 
 	var caption tele.Formatted
@@ -271,18 +338,22 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 	if err != nil {
 		return nil, sentOut{}, err
 	}
-	mimeType := sniffMIME(f, fi.Name())
+	mimeType := sniffMIME(src.at, src.name)
 	up := tele.Upload{
-		File: f, Size: fi.Size(), Name: fi.Name(), MimeType: mimeType,
-		AsPhoto: !in.AsDocument && fi.Size() <= maxPhotoSize &&
+		File: src.body, Size: src.size, Name: src.name, MimeType: mimeType,
+		AsPhoto: !in.AsDocument && !src.text && src.size <= maxPhotoSize &&
 			(mimeType == "image/jpeg" || mimeType == "image/png" || mimeType == "image/webp"),
 	}
 	up.Uploaded = &atomic.Int64{}
 
-	key := jobKey{chat: r.Marked, ref: uploadRef(in, f.Name(), fi)}
-	info := jobInfo{kind: kindUpload, planned: f.Name(), size: fi.Size(), mime: mimeType}
+	planned := src.path
+	if planned == "" {
+		planned = src.name
+	}
+	key := jobKey{chat: r.Marked, ref: uploadRef(in, src.ident)}
+	info := jobInfo{kind: kindUpload, planned: planned, size: src.size, mime: mimeType}
 	j, created, err := s.downloads.startOrFind(key, info, func(ctx context.Context, j *job) (string, error) {
-		defer f.Close()
+		defer src.close()
 		j.setProgress(byteCount{up.Uploaded})
 		id, err := s.svc.SendFile(ctx, r, up, caption, in.ReplyTo, in.TopicID,
 			tele.RandomID(scopedKey("send_file", r.Marked, in.IdempotencyKey), 0))
@@ -290,7 +361,9 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 			err = context.Cause(ctx) // server stopped, stalled or too long
 		}
 		// The job writes the audit line, once, whoever is still waiting.
-		_, out, err := s.sent("send_file", r.Marked, id, in.ReplyTo, f.Name(), err)
+		e := src.audit
+		e.Tool, e.ChatID = "send_file", r.Marked
+		_, out, err := s.sentEntry(e, id, in.ReplyTo, err)
 		j.value = out
 		return "", err
 	})
@@ -305,12 +378,15 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 	case <-j.done:
 	default:
 		got := j.downloaded()
-		return nil, sentOut{Status: "uploading", ChatID: r.Marked, Uploaded: got, Size: j.info.size,
-			EtaSeconds: etaSeconds(got, j.info.size, time.Since(j.started)),
-			Next: fmt.Sprintf("Not sent yet. Call send_file again with the same arguments; each call waits up "+
+		next := "Not sent yet. Call send_file again with the same arguments; each call waits up to about 45 s. " +
+			"It is the same upload, so the message is never sent twice."
+		if src.path != "" {
+			next = fmt.Sprintf("Not sent yet. Call send_file again with the same arguments; each call waits up "+
 				"to about 45 s. From a shell, `%s` waits until it is sent and prints the message id. Either way "+
-				"it is the same upload, so the message is never sent twice.", sendCommand(in, f.Name())),
-		}, nil
+				"it is the same upload, so the message is never sent twice.", sendCommand(in, src.path))
+		}
+		return nil, sentOut{Status: "uploading", ChatID: r.Marked, Uploaded: got, Size: j.info.size,
+			EtaSeconds: etaSeconds(got, j.info.size, time.Since(j.started)), Next: next}, nil
 	}
 	if _, err := j.result(); err != nil {
 		s.downloads.forget(j) // reported now; the next call tries again
@@ -324,12 +400,12 @@ func (s *Server) sendFile(ctx context.Context, _ *mcp.CallToolRequest, in sendFi
 // uploadRef identifies a send_file job: its idempotency_key or, without
 // one, everything that makes the message, so a repeated call while it
 // uploads, or soon after, is the same job and never sends twice.
-func uploadRef(in sendFileIn, real string, fi os.FileInfo) string {
+func uploadRef(in sendFileIn, ident string) string {
 	if in.IdempotencyKey != "" {
 		return "key\x00" + in.IdempotencyKey
 	}
-	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d\x00%d\x00%s\x00%s\x00%v\x00%d\x00%d",
-		real, fi.Size(), fi.ModTime().UnixNano(), in.Caption, in.ParseMode, in.AsDocument, in.ReplyTo, in.TopicID))
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%s\x00%s\x00%v\x00%d\x00%d",
+		ident, in.Caption, in.ParseMode, in.AsDocument, in.ReplyTo, in.TopicID))
 	return "args\x00" + hex.EncodeToString(sum[:])
 }
 
@@ -375,13 +451,13 @@ type byteCount struct{ n *atomic.Int64 }
 func (b byteCount) Written() int64 { return b.n.Load() }
 
 // sniffMIME guesses the type from the extension, then from the content.
-func sniffMIME(f *os.File, name string) string {
+func sniffMIME(body io.ReaderAt, name string) string {
 	if t := mime.TypeByExtension(strings.ToLower(filepath.Ext(name))); t != "" {
 		t, _, _ = strings.Cut(t, ";")
 		return t
 	}
 	head := make([]byte, 512)
-	n, _ := f.ReadAt(head, 0)
+	n, _ := body.ReadAt(head, 0)
 	t, _, _ := strings.Cut(http.DetectContentType(head[:n]), ";")
 	return t
 }

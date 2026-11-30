@@ -21,6 +21,8 @@ type Entry struct {
 	ToChatID int64  `json:"to_chat_id,omitempty"`
 	IDs      []int  `json:"message_ids,omitempty"`
 	Path     string `json:"path,omitempty"`
+	FileName string `json:"file_name,omitempty"` // a sent file that came from no path
+	Size     int64  `json:"size,omitempty"`      // bytes of a sent file
 	Error    string `json:"error,omitempty"`
 }
 

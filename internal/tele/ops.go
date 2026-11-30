@@ -52,12 +52,17 @@ type Message struct {
 	// StickerEmoji is the emoji a sticker stands for, so its meaning needs
 	// no download.
 	StickerEmoji string `json:"sticker_emoji,omitempty"`
-	Edited       bool   `json:"edited,omitempty"`
-	Forward      bool   `json:"forwarded,omitempty"`
-	Service      string `json:"service,omitempty"`
+	// File is a document's name, type, size and duration; nil for photos,
+	// text and media without a file.
+	File    *File  `json:"file,omitempty"`
+	Edited  bool   `json:"edited,omitempty"`
+	Forward bool   `json:"forwarded,omitempty"`
+	Service string `json:"service,omitempty"`
 	// Links lists hyperlinks whose target is hidden behind other text
 	// ([text](url)); plain URLs are already visible in Text.
 	Links []Link `json:"links,omitempty"`
+	// Mentions lists the users the text mentions by @username or by link.
+	Mentions []Mention `json:"mentions,omitempty"`
 	// EditDate is Telegram's raw edit time, for ordering edits; 0 if never edited.
 	EditDate int `json:"-"`
 }
@@ -209,6 +214,23 @@ func (s *Service) Get(ctx context.Context, r Resolved, ids []int) ([]Message, er
 		return nil, err
 	}
 	return slices.DeleteFunc(msgs, func(m Message) bool { return m.ChatID != r.Marked || m.Service == "empty" }), nil
+}
+
+// GetCached fetches one message of a chat in the peer cache with a single
+// request; unlike Get through Resolve it never refreshes the dialogs, so
+// an uncached chat is an error, not a second request. found is false when
+// the message is gone or in another chat.
+func (s *Service) GetCached(ctx context.Context, chat int64, id int) (msg Message, found bool, err error) {
+	kind, plain := splitMarked(chat)
+	p, err := s.Peers.Get(ctx, kind, plain)
+	if err != nil {
+		return Message{}, false, err
+	}
+	msgs, err := s.Get(ctx, toResolved(p), []int{id})
+	if err != nil || len(msgs) == 0 {
+		return Message{}, false, err
+	}
+	return msgs[0], true, nil
 }
 
 // Send posts text, optionally as a reply and/or into a forum topic, and
@@ -422,15 +444,14 @@ func (s *Service) messages(ctx context.Context, res tg.MessagesMessagesClass) ([
 				Date:    unix(msg.Date),
 				Out:     msg.Out,
 				Text:    sanitize.Text(msg.Message),
-				Media:   mediaKind(msg.Media),
 				Edited:  msg.EditDate != 0,
 				Forward: msg.FwdFrom.FromID != nil || msg.FwdFrom.FromName != "" || msg.FwdFrom.Date != 0,
 				Links:   hiddenLinks(msg.Message, msg.Entities),
 			}
+			x.Mentions = s.mentions(ctx, msg.Message, msg.Entities, m.GetUsers())
 			x.EditDate = msg.EditDate
-			if st, ok := sticker(msg.Media); ok {
-				x.StickerEmoji = sanitize.Name(st.Alt)
-			}
+			att := describeAttachment(msg.Media)
+			x.Media, x.File, x.StickerEmoji = att.Kind, att.File, att.StickerEmoji
 			if from, ok := msg.GetFromID(); ok {
 				x.FromID = markedPeer(from)
 			} else if !msg.Out {
@@ -472,24 +493,6 @@ func (s *Service) senderName(ctx context.Context, names map[int64]string, marked
 	return sanitize.Name(p.Title)
 }
 
-// sticker returns a message's sticker attribute, if it is a sticker.
-func sticker(m tg.MessageMediaClass) (*tg.DocumentAttributeSticker, bool) {
-	md, ok := m.(*tg.MessageMediaDocument)
-	if !ok {
-		return nil, false
-	}
-	d, ok := md.Document.(*tg.Document)
-	if !ok {
-		return nil, false
-	}
-	for _, a := range d.Attributes {
-		if st, ok := a.(*tg.DocumentAttributeSticker); ok {
-			return st, true
-		}
-	}
-	return nil, false
-}
-
 // hiddenLinks extracts [text](url) links. Entity offsets count UTF-16
 // code units, so the text is indexed in UTF-16.
 func hiddenLinks(text string, ents []tg.MessageEntityClass) []Link {
@@ -512,56 +515,6 @@ func hiddenLinks(text string, ents []tg.MessageEntityClass) []Link {
 		})
 	}
 	return out
-}
-
-func mediaKind(m tg.MessageMediaClass) string {
-	switch m := m.(type) {
-	case nil, *tg.MessageMediaEmpty:
-		return ""
-	case *tg.MessageMediaWebPage:
-		// A link preview, not a file: get_media_info reports it as not
-		// downloadable, and the name says so up front.
-		return "link_preview"
-	case *tg.MessageMediaDocument:
-		d, ok := m.Document.(*tg.Document)
-		if !ok {
-			return "document"
-		}
-		// Attributes come in no fixed order, and video stickers and GIFs
-		// carry a video attribute too: collect them all, then decide, most
-		// specific kind first.
-		var sticker, gif, round, video, voice, audio bool
-		for _, a := range d.Attributes {
-			switch a := a.(type) {
-			case *tg.DocumentAttributeSticker:
-				sticker = true
-			case *tg.DocumentAttributeAnimated:
-				gif = true
-			case *tg.DocumentAttributeVideo:
-				video, round = true, round || a.RoundMessage
-			case *tg.DocumentAttributeAudio:
-				audio, voice = true, voice || a.Voice
-			}
-		}
-		switch {
-		case sticker:
-			return "sticker"
-		case gif:
-			return "gif"
-		case round:
-			return "video_note"
-		case video:
-			return "video"
-		case voice:
-			return "voice"
-		case audio:
-			return "audio"
-		}
-		return "document"
-	default:
-		// messageMediaGeoLive -> "geolive", matching the lowercase kinds above.
-		return strings.ToLower(strings.TrimPrefix(m.TypeName(), "messageMedia"))
-	}
 }
 
 // sentID finds the ID Telegram assigned to the message sent with randomID.

@@ -6,14 +6,11 @@ import (
 	"fmt"
 	"io"
 	"mime"
-	"os"
 	"sync/atomic"
 
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
-
-	"github.com/itskamol/telegram-mcp-go/internal/sanitize"
 )
 
 // MediaInfo describes a message's attachment.
@@ -52,10 +49,18 @@ func (s *Service) Media(ctx context.Context, r Resolved, id int) (MediaFile, err
 	if err != nil {
 		return MediaFile{}, err
 	}
-	f := MediaFile{Info: MediaInfo{ChatID: r.Marked, MessageID: id, Kind: mediaKind(msg.Media)}}
-	switch m := msg.Media.(type) {
-	case nil, *tg.MessageMediaEmpty:
+	return mediaFile(r, id, msg.Media)
+}
+
+// mediaFile describes media for get_media_info and downloads, from the same
+// description the message tools show.
+func mediaFile(r Resolved, id int, media tg.MessageMediaClass) (MediaFile, error) {
+	att := describeAttachment(media)
+	if att.Kind == "" {
 		return MediaFile{}, ErrNoMedia
+	}
+	f := MediaFile{Info: MediaInfo{ChatID: r.Marked, MessageID: id, Kind: att.Kind}}
+	switch m := media.(type) {
 	case *tg.MessageMediaPhoto:
 		p, ok := m.Photo.(*tg.Photo)
 		if !ok {
@@ -72,24 +77,12 @@ func (s *Service) Media(ctx context.Context, r Resolved, id int) (MediaFile, err
 		f.Location = photoLocation(p, best.Type)
 	case *tg.MessageMediaDocument:
 		d, ok := m.Document.(*tg.Document)
-		if !ok {
+		if !ok || att.File == nil {
 			return f, nil
 		}
-		f.Info.MimeType, f.Info.Size, f.Info.Downloadable = d.MimeType, d.Size, true
-		for _, a := range d.Attributes {
-			switch a := a.(type) {
-			case *tg.DocumentAttributeFilename:
-				f.Info.FileName = sanitize.Name(a.FileName)
-			case *tg.DocumentAttributeVideo:
-				f.Info.Width, f.Info.Height, f.Info.Duration = a.W, a.H, int(a.Duration)
-			case *tg.DocumentAttributeImageSize:
-				f.Info.Width, f.Info.Height = a.W, a.H
-			case *tg.DocumentAttributeAudio:
-				f.Info.Duration = a.Duration
-			case *tg.DocumentAttributeSticker:
-				f.Info.StickerEmoji = sanitize.Name(a.Alt)
-			}
-		}
+		f.Info.FileName, f.Info.MimeType, f.Info.Size = att.File.Name, att.File.MimeType, att.File.Size
+		f.Info.Duration, f.Info.Width, f.Info.Height = att.File.Duration, att.Width, att.Height
+		f.Info.StickerEmoji, f.Info.Downloadable = att.StickerEmoji, true
 		f.Location = &tg.InputDocumentFileLocation{ID: d.ID, AccessHash: d.AccessHash, FileReference: d.FileReference}
 		f.DC = d.DCID
 	}
@@ -231,9 +224,9 @@ func (s *Service) fetch(ctx context.Context, r Resolved, ids []int) (tg.Messages
 	return res, nil
 }
 
-// Upload is a local file to send.
+// Upload is a file to send: one from disk or content held in memory.
 type Upload struct {
-	File     *os.File
+	File     io.Reader
 	Size     int64
 	Name     string
 	MimeType string
