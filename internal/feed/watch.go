@@ -193,12 +193,12 @@ func (w *Watcher) follow(ctx context.Context) error {
 // about new messages; on a file created or replaced since, everything in
 // it is new, so it starts from zero.
 func (w *Watcher) start(ctx context.Context, conn *sql.Conn, original bool) (cursor, error) {
-	off, err := readOffset(ctx, conn, w.Account, w.Consumer)
+	r, err := readConsumer(ctx, conn, w.Account, w.Consumer)
 	if err != nil {
 		return cursor{}, err
 	}
-	committed := off.Committed
-	if !off.Known && original {
+	committed := r.Committed
+	if !r.Known && original {
 		if committed, err = w.counter(ctx, conn); err != nil {
 			return cursor{}, err
 		}
@@ -286,12 +286,12 @@ func (w *Watcher) settled(ctx context.Context, conn *sql.Conn, c *cursor) error 
 // announced messages stay unacknowledged for Stale, so they are announced
 // again in the same Notice format.
 func (w *Watcher) restale(ctx context.Context, conn *sql.Conn, c *cursor) error {
-	off, err := readOffset(ctx, conn, w.Account, w.Consumer)
+	r, err := readConsumer(ctx, conn, w.Account, w.Consumer)
 	if err != nil {
 		return err
 	}
-	committed := off.Committed
-	if !off.Known {
+	committed := r.Committed
+	if !r.Known {
 		committed = c.floor
 	}
 	committed = max(committed, c.floor)
