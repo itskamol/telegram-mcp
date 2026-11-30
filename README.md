@@ -250,7 +250,7 @@ chooses its chats with `set_feed_filter` (see Filters below).
   - every message carries `wakes: true|false`.
 
   Acknowledging a batch moves the cursor past its quiet messages too.
-  `telegram-mcp watch` does not follow the wake filter yet.
+  `telegram-mcp watch` follows the same wake filter.
 - **Settle**: people often write three to five short messages in a row.
   With `settle_seconds` as well as `wait_seconds`, the call does not return
   at the first waking message: it keeps collecting until no new message of
@@ -340,23 +340,36 @@ telegram-mcp watch --consumer default
 ```
 
 ```json
-{"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1}
+{"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1,"quiet":3}
 ```
 
-- Only messages the consumer's filter lets through are announced: its
-  `chat_ids` (all watched chats if it has none) and `direction`, so a
-  consumer set to `in` is not woken by the account's own messages.
-- One line per chat with new or edited messages: ids only, never message
-  text, so nothing private ends up in notifications or logs. `first_id` and
-  `last_id` are Telegram message ids, not `get_new_messages` cursors. An
-  edit is announced like a new message; `edits` says how many of `count`
-  are edits, so a batch with `edits` equal to `count` holds nothing new. The agent then calls
+- `watch` asks the same query as `get_new_messages`, so a line always means
+  the next read holds a waking message. Only messages the consumer's read
+  filter lets through count: its `chat_ids` (all watched chats if it has
+  none) and `direction`, so a consumer set to `in` is not woken by the
+  account's own messages. Only messages its wake filter wakes on are
+  announced: with `wake: "addressed"`, a conversation between other people
+  prints nothing, and a mention prints one line.
+- One line per chat with new or edited waking messages: ids only, never
+  message text, so nothing private ends up in notifications or logs.
+  `first_id` and `last_id` are the Telegram message ids of the first and
+  last waking message, not `get_new_messages` cursors; `count` is how many
+  wake. An edit is announced like a new message; `edits` says how many of
+  `count` are edits, so a batch with `edits` equal to `count` holds nothing
+  new. `quiet` is how many of the chat's messages the next read also holds
+  that do not wake (always 0 with `wake: "all"`). The agent then calls
   `get_new_messages(consumer, ack_cursor)` to read and acknowledge.
+- A filter change with `set_feed_filter` applies to a running `watch` at
+  once; switching to `wake: "all"` announces quiet messages already pending.
 - It never writes and never acknowledges; delivery guarantees stay with the
-  consumer's server-side offset. Messages left unacknowledged for 5
+  consumer's server-side offset. Waking messages left unacknowledged for 5
   minutes are announced again in the same format, so an
-  agent that died mid-batch is woken again; unacknowledged messages from
-  before `watch` started are announced at once.
+  agent that died mid-batch is woken again; quiet messages alone never are.
+  Unacknowledged waking messages from before `watch` started are announced
+  at once.
+- It reads databases written by an older server, without the chat filter,
+  direction or wake columns: what is missing reads as the default (every
+  chat, both directions, every message wakes).
 - It reads the database read-only next to the running server, without the
   profile lock, and holds no read transaction between checks, so the
   server's WAL checkpoints are never blocked. It checks `PRAGMA
@@ -366,7 +379,7 @@ telegram-mcp watch --consumer default
   Ctrl-C, `SIGTERM` or `SIGALRM`.
 - A monitor with a time limit (Claude Code's Monitor has one) ends `watch`;
   the agent has to start it again. Nothing is missed in between: a new
-  `watch` announces every message the consumer has not acknowledged.
+  `watch` announces every waking message the consumer has not acknowledged.
 
 ## Safety settings
 

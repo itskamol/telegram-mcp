@@ -18,16 +18,20 @@ import (
 )
 
 // Notice is one line of `telegram-mcp watch`: a chat has new or edited
-// messages. It carries ids only; the agent reads the messages, and
-// acknowledges them, through get_new_messages.
+// messages that wake the consumer. It carries ids only; the agent reads the
+// messages, and acknowledges them, through get_new_messages.
 type Notice struct {
 	ChatID  int64 `json:"chat_id"`
 	FirstID int   `json:"first_id"`
 	LastID  int   `json:"last_id"`
-	Count   int   `json:"count"`
+	// Count is the number of waking messages; FirstID and LastID span them.
+	Count int `json:"count"`
 	// Edits counts the messages of Count that are edited versions; an
 	// edit is announced like a new message.
 	Edits int `json:"edits"`
+	// Quiet counts the messages of this chat the next read holds that the
+	// wake filter would not wake on. It is always 0 with wake "all".
+	Quiet int `json:"quiet"`
 }
 
 // Watcher prints a Notice line whenever the buffer gains messages. It is
@@ -142,12 +146,12 @@ func (w *Watcher) follow(ctx context.Context) error {
 // about new messages; on a file created or replaced since, everything in
 // it is new, so it starts from zero.
 func (w *Watcher) start(ctx context.Context, conn *sql.Conn, original bool) (cursor, error) {
-	cs, err := w.consumer(ctx, conn)
+	off, err := readOffset(ctx, conn, w.Account, w.Consumer)
 	if err != nil {
 		return cursor{}, err
 	}
-	committed := cs.committed
-	if !cs.found && original {
+	committed := off.Committed
+	if !off.Known && original {
 		if committed, err = w.counter(ctx, conn); err != nil {
 			return cursor{}, err
 		}
@@ -169,69 +173,37 @@ func (w *Watcher) announce(ctx context.Context, conn *sql.Conn, c *cursor) error
 			c.hw = 0
 		}
 	}
-	cs, err := w.consumer(ctx, conn)
+	// The Consumer module's query, so a line means what get_new_messages
+	// would wake on. It returns with its rows closed: the lines are written
+	// only after the read transaction ends, or a stuck reader of Out would
+	// keep it open and starve the server's checkpoints.
+	p, err := pendingAfter(ctx, conn, w.Account, w.Consumer, c.hw)
 	if err != nil {
 		return err
 	}
-	notices, top, err := w.pending(ctx, conn, c.hw, cs)
-	if err != nil {
-		return err
-	}
-	// Written only after the read transaction is closed: a stuck reader of
-	// Out would otherwise keep it open and starve the server's checkpoints.
-	for _, n := range notices {
+	for _, ch := range p.Chats {
+		n := Notice{ChatID: ch.ChatID, FirstID: ch.FirstID, LastID: ch.LastID, Count: ch.Count, Edits: ch.Edits, Quiet: ch.Quiet}
 		if err := w.emit(n); err != nil {
 			return err
 		}
 	}
-	c.hw = top // only after every line was written
+	// Only past waking messages, and only after every line was written:
+	// quiet ones stay ahead of the mark, so a wake filter changed to all
+	// still announces them.
+	c.hw = p.Top
 	return nil
-}
-
-// pending reads one Notice per chat with messages after hw that the
-// consumer's filter lets through, and the highest seq among them, in one
-// short read transaction.
-func (w *Watcher) pending(ctx context.Context, conn *sql.Conn, hw int64, cs consumerState) ([]Notice, int64, error) {
-	where, args := inChats, []any{w.Account, hw, cs.chats, cs.chats}
-	if cs.directed {
-		where += ` AND ` + inDirection
-		args = append(args, cs.direction, cs.direction)
-	}
-	rows, err := conn.QueryContext(ctx, `
-		SELECT chat_id, MIN(message_id), MAX(message_id), COUNT(*), SUM(edit_date > 0), MAX(seq)
-		FROM feed_messages WHERE account = ? AND seq > ? AND `+where+`
-		GROUP BY chat_id ORDER BY MIN(seq)`, args...)
-	if isNoTable(err) {
-		return nil, hw, nil
-	}
-	if err != nil {
-		return nil, hw, err
-	}
-	defer rows.Close()
-	var out []Notice
-	top := hw
-	for rows.Next() {
-		var n Notice
-		var maxSeq int64
-		if err := rows.Scan(&n.ChatID, &n.FirstID, &n.LastID, &n.Count, &n.Edits, &maxSeq); err != nil {
-			return nil, hw, err
-		}
-		out = append(out, n)
-		top = max(top, maxSeq)
-	}
-	return out, top, rows.Err()
 }
 
 // restale rolls the high-water mark back to the consumer's offset when
 // announced messages stay unacknowledged for Stale, so they are announced
 // again in the same Notice format.
 func (w *Watcher) restale(ctx context.Context, conn *sql.Conn, c *cursor) error {
-	cs, err := w.consumer(ctx, conn)
+	off, err := readOffset(ctx, conn, w.Account, w.Consumer)
 	if err != nil {
 		return err
 	}
-	committed := cs.committed
-	if !cs.found {
+	committed := off.Committed
+	if !off.Known {
 		committed = c.floor
 	}
 	committed = max(committed, c.floor)
@@ -247,41 +219,6 @@ func (w *Watcher) restale(ctx context.Context, conn *sql.Conn, c *cursor) error 
 		return w.announce(ctx, conn, c)
 	}
 	return nil
-}
-
-// consumerState is a consumer's acknowledged offset and filter.
-type consumerState struct {
-	committed int64
-	chats     string // JSON array of chat ids; '' means every chat
-	direction string
-	found     bool
-	// directed is false on a database of a server older than the
-	// direction column, which has no feed_messages.out to filter on.
-	directed bool
-}
-
-// consumer reads the consumer's acknowledged offset and filter. A server
-// older than the chat_ids or direction column has no such filter.
-func (w *Watcher) consumer(ctx context.Context, conn *sql.Conn) (consumerState, error) {
-	cs := consumerState{direction: DirectionBoth, directed: true}
-	const q = `FROM feed_consumers WHERE account = ? AND name = ?`
-	err := conn.QueryRowContext(ctx, `SELECT committed, chat_ids, direction `+q, w.Account, w.Consumer).
-		Scan(&cs.committed, &cs.chats, &cs.direction)
-	if isNoColumn(err) {
-		cs.directed = false
-		err = conn.QueryRowContext(ctx, `SELECT committed, chat_ids `+q, w.Account, w.Consumer).Scan(&cs.committed, &cs.chats)
-	}
-	if isNoColumn(err) {
-		err = conn.QueryRowContext(ctx, `SELECT committed `+q, w.Account, w.Consumer).Scan(&cs.committed)
-	}
-	switch {
-	case errors.Is(err, sql.ErrNoRows), isNoTable(err):
-		return consumerState{direction: DirectionBoth, directed: cs.directed}, nil
-	case err != nil:
-		return consumerState{}, err
-	}
-	cs.found = true
-	return cs, nil
 }
 
 func (w *Watcher) counter(ctx context.Context, conn *sql.Conn) (int64, error) {
