@@ -147,3 +147,42 @@ func TestListMessagesThroughTool(t *testing.T) {
 		t.Errorf("second page = %+v, want %+v and no more", rest, want)
 	}
 }
+
+func TestSendMessageThroughTool(t *testing.T) {
+	fake := teletest.New(fakeSelf)
+	fake.AddChat(fakeForum)
+	fake.AddMessage(&tg.Message{ID: 41, PeerID: &tg.PeerChannel{ChannelID: fakeForum.ID}, Message: "question"})
+	cs := fakeSession(t, fake, Policy{MaxDelete: 20})
+
+	got := callTool[toolSent](t, cs, "send_message", map[string]any{"chat": "-1001889276137", "text": "answer", "reply_to": 41})
+	if got.ChatID != -1001889276137 || got.MessageID != 42 {
+		t.Errorf("send_message = %+v, want chat -1001889276137, message 42", got)
+	}
+
+	reqs := teletest.Recorded[*tg.MessagesSendMessageRequest](fake)
+	if len(reqs) != 1 {
+		t.Fatalf("%d sends recorded, want 1", len(reqs))
+	}
+	req := reqs[0]
+	if p, ok := req.Peer.(*tg.InputPeerChannel); !ok || p.ChannelID != 1889276137 || p.AccessHash != 9 {
+		t.Errorf("peer = %#v, want the forum with its access hash", req.Peer)
+	}
+	if req.Message != "answer" {
+		t.Errorf("text = %q", req.Message)
+	}
+	if r, ok := req.ReplyTo.(*tg.InputReplyToMessage); !ok || r.ReplyToMsgID != 41 || r.TopMsgID != 0 {
+		t.Errorf("reply_to = %#v, want message 41", req.ReplyTo)
+	}
+
+	// The sent message is in the chat now.
+	echo := callTool[toolMessage](t, cs, "get_message", map[string]any{"chat": -1001889276137, "message_id": 42})
+	if echo.Text != "answer" || echo.ReplyTo != 41 || echo.FromID != 100 {
+		t.Errorf("sent message reads back as %+v", echo)
+	}
+}
+
+// toolSent is send_message's and send_file's answer.
+type toolSent struct {
+	ChatID    int64 `json:"chat_id"`
+	MessageID int   `json:"message_id"`
+}
