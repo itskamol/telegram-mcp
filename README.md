@@ -70,6 +70,30 @@ server keys an upload by its arguments, so running the same command again
 upload and never sends twice within 30 minutes. Stopping it stops the
 waiting only: the upload goes on in the server.
 
+### Acknowledging from a shell
+
+```bash
+telegram-mcp ack --consumer pos-group --cursor 1234 [--account name]
+```
+
+```json
+{"consumer":"pos-group","cursor":1234}
+```
+
+Acknowledges a consumer's messages up to and including `--cursor` (the
+`cursor` of a `get_new_messages` answer) through the running server,
+exactly as `get_new_messages` with `ack_cursor` does, and prints the
+stored position. A script woken by `telegram-mcp watch` can then ack and
+restart `watch` in one shell call, without a second `get_new_messages`
+call only to acknowledge; `watch` stops announcing those messages. The
+call it makes returns the next batch, which `ack` drops unread, so it
+stays unacknowledged and is delivered again. Exit status 1, with a
+message, when no server is running, the consumer has never read with
+`get_new_messages` (the tool would create it), or the cursor is behind
+the stored one (the tool would ignore it); the same cursor again is fine.
+It uses the read-only socket and reads the consumer's position from the
+database read-only, as `watch` does.
+
 ### Update
 
 ```bash
@@ -298,7 +322,8 @@ telegram-mcp watch --consumer default
   `last_id` are Telegram message ids, not `get_new_messages` cursors. An
   edit is announced like a new message; `edits` says how many of `count`
   are edits, so a batch with `edits` equal to `count` holds nothing new. The agent then calls
-  `get_new_messages(consumer, ack_cursor)` to read and acknowledge.
+  `get_new_messages(consumer, ack_cursor)` to read and acknowledge, or
+  acknowledges with `telegram-mcp ack --consumer <name> --cursor <n>`.
 - It never writes and never acknowledges; delivery guarantees stay with the
   consumer's server-side offset. Messages left unacknowledged for 5
   minutes are announced again in the same format, so an

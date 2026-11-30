@@ -325,3 +325,27 @@ func isSQLiteError(err error, msg string) bool {
 	return errors.As(err, &se) && se.Code() == sqlite3.SQLITE_ERROR &&
 		strings.Contains(se.Error(), msg)
 }
+
+// Offset reads a consumer's acknowledged position from the database at
+// path, read-only, as watch does. found is false when the consumer has
+// never read (no row), or the database or its feed tables do not exist.
+// `telegram-mcp ack` checks it before acknowledging, since
+// get_new_messages creates an unknown consumer and ignores a cursor behind
+// the stored one.
+func Offset(ctx context.Context, path, account, consumer string) (committed int64, found bool, err error) {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return 0, false, nil
+	}
+	db, err := storage.OpenReadOnly(path)
+	if err != nil {
+		return 0, false, err
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	defer conn.Close()
+	cs, err := (&Watcher{Account: account, Consumer: consumer}).consumer(ctx, conn)
+	return cs.committed, cs.found, err
+}

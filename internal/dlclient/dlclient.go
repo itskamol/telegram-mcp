@@ -1,5 +1,6 @@
-// Package dlclient drives download_media from a shell: it calls the tool
-// until the download is done, so an agent can run one command in the
+// Package dlclient drives the running server's tools from a shell, for
+// telegram-mcp download, send and ack. Download and send call their tool
+// until the file is done or sent, so an agent can run one command in the
 // background and be told when it ends, instead of polling the file.
 package dlclient
 
@@ -164,4 +165,32 @@ func Send(ctx context.Context, cs *mcp.ClientSession, args map[string]any, progr
 			}
 		}
 	}
+}
+
+// ErrNoFeed means the server has no get_new_messages tool: no chat is
+// watched (watch_chat_ids or watch_all in config.toml).
+var ErrNoFeed = errors.New("get_new_messages is not available: the server watches no chat (watch_chat_ids or watch_all in config.toml)")
+
+// Ack acknowledges consumer's messages up to and including cursor, by
+// calling get_new_messages with ack_cursor, exactly as an agent does. The
+// batch that call returns is dropped unread: it stays unacknowledged, so
+// get_new_messages and watch deliver it again. limit is 1 to keep that
+// batch small (0 would mean the default 50), and there is no wait.
+func Ack(ctx context.Context, cs *mcp.ClientSession, consumer string, cursor int64) error {
+	tools, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(tools.Tools, func(t *mcp.Tool) bool { return t.Name == "get_new_messages" }) {
+		return ErrNoFeed
+	}
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_new_messages",
+		Arguments: map[string]any{"consumer": consumer, "ack_cursor": cursor, "limit": 1}})
+	if err != nil {
+		return err
+	}
+	if res.IsError {
+		return errors.New(text(res))
+	}
+	return nil
 }

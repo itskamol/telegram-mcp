@@ -462,3 +462,82 @@ func TestWatchCountsEdits(t *testing.T) {
 		t.Fatalf("notices %+v, want a new message, then one edit", got)
 	}
 }
+
+func TestOffset(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "o.db")
+	if _, found, err := Offset(ctx, path, "default", "pos"); err != nil || found {
+		t.Fatalf("no database: found %v, err %v", found, err)
+	}
+	db, s := writer(t, path)
+	defer db.Close()
+	if _, found, err := Offset(ctx, path, "default", "pos"); err != nil || found {
+		t.Fatalf("consumer that never read: found %v, err %v", found, err)
+	}
+	add(t, s, watched, 1, 0)
+	add(t, s, watched, 2, 0)
+	b, err := s.Fetch(ctx, "pos", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := Offset(ctx, path, "default", "pos"); err != nil || !found || got != 0 {
+		t.Fatalf("delivered, not acked: %d, %v, %v", got, found, err)
+	}
+	if _, err := s.Fetch(ctx, "pos", b.Cursor, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got, found, err := Offset(ctx, path, "default", "pos"); err != nil || !found || got != b.Cursor {
+		t.Fatalf("after the ack: %d, %v, %v; want %d", got, found, err, b.Cursor)
+	}
+	if _, found, _ := Offset(ctx, path, "other", "pos"); found {
+		t.Fatal("found the consumer under another account")
+	}
+}
+
+// telegram-mcp ack calls get_new_messages with ack_cursor and limit 1 and
+// drops the answer. The acknowledged messages are not announced again;
+// the one that answer delivered stays unacknowledged and is.
+func TestWatchAfterCLIAck(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "k.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	if _, err := s.Fetch(ctx, "pos", 0, 10); err != nil { // consumer exists
+		t.Fatal(err)
+	}
+	r := startWatch(t, path, "pos", 150*time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
+	add(t, s, watched, 1, 0)
+	add(t, s, watched, 2, 0)
+	// Two commits may come as one notice or two; wait for the one with 2.
+	before := 0
+	for deadline := time.Now().Add(3 * time.Second); before == 0 && time.Now().Before(deadline); {
+		for i, n := range r.out.notices(t) {
+			if n.LastID == 2 {
+				before = i + 1
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if before == 0 {
+		t.Fatalf("messages 1 and 2 never announced: %+v", r.out.notices(t))
+	}
+	b, err := s.Fetch(ctx, "pos", 0, 10) // the agent reads both...
+	if err != nil {
+		t.Fatal(err)
+	}
+	add(t, s, watched, 3, 0)                                    // ...and a third arrives before the ack
+	if _, err := s.Fetch(ctx, "pos", b.Cursor, 1); err != nil { // the ack
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond) // several Stale periods
+	got := r.out.notices(t)
+	for _, n := range got[before:] {
+		if n.FirstID < 3 {
+			t.Fatalf("acknowledged message announced again: %+v", got)
+		}
+	}
+	if last := got[len(got)-1]; last.FirstID != 3 || last.LastID != 3 {
+		t.Fatalf("message 3 is unacknowledged and should be announced (again): %+v", got)
+	}
+}

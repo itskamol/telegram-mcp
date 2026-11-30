@@ -6,11 +6,15 @@
 //	telegram-mcp logout [--account name]
 //	telegram-mcp install claude-desktop|claude-code [--name telegram] [--read-only] [--force]
 //	telegram-mcp watch [--consumer default] [--account name]
+//	telegram-mcp ack --consumer <name> --cursor <n> [--account name]
+//	telegram-mcp download --chat <chat> --message <id> [...]
+//	telegram-mcp send --chat <chat> --file <path> [...]
 //	telegram-mcp version
 package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -61,6 +65,11 @@ Usage:
   telegram-mcp logout [--account name]
   telegram-mcp install claude-desktop|claude-code [--name telegram] [--read-only] [--force]
   telegram-mcp watch  [--consumer default] [--account name]   wake an agent on new messages (below)
+  telegram-mcp ack --consumer <name> --cursor <n> [--account name]
+                     acknowledge the consumer's messages up to and including the cursor,
+                     as get_new_messages with ack_cursor does, through the running server;
+                     prints {"consumer":"<name>","cursor":<n>} (exit 1 if no server is
+                     running, the consumer is unknown or the cursor is behind the stored one)
   telegram-mcp download --chat <chat> --message <id> [--dir d] [--file-name n] [--account name]
                      download a message's attachment through the running server; waits
                      until done, prints the path (exit 1 on failure)
@@ -74,9 +83,10 @@ Usage:
 watch prints one JSON line per chat with new or edited messages, ids only:
   {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1}
 first_id and last_id are Telegram message ids, not get_new_messages
-cursors; edits says how many of count are edits of earlier messages. watch never acknowledges anything: read and ack with
-get_new_messages for the same consumer. Messages left unacknowledged for
-5 minutes are announced again. It runs until stopped (Ctrl-C, SIGTERM or
+cursors; edits says how many of count are edits of earlier messages. watch never acknowledges anything: read with
+get_new_messages for the same consumer and ack with its ack_cursor or with
+telegram-mcp ack. Messages left unacknowledged for 5 minutes are announced
+again. It runs until stopped (Ctrl-C, SIGTERM or
 SIGALRM) or until its output is closed.
 
 Settings live in ~/.config/telegram-mcp/config.toml (see "status").
@@ -113,6 +123,8 @@ func main() {
 		err = runDownload(ctx, args)
 	case "send":
 		err = runSend(ctx, args)
+	case "ack":
+		err = runAck(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -817,5 +829,64 @@ func runSend(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println(id)
+	return nil
+}
+
+// runAck acknowledges a consumer's messages up to and including --cursor
+// through the running server, as get_new_messages with ack_cursor does, and
+// prints the stored position. A script that wakes on `watch` can read with
+// get_new_messages, then ack and restart watch in one shell call. Unlike
+// the tool it refuses an unknown consumer (the tool would create one) and
+// a cursor behind the stored one (the tool ignores it): from a shell
+// either is a typo. The same cursor again is fine. It uses the read-only
+// socket: acknowledging changes nothing on Telegram.
+func runAck(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("ack", flag.ContinueOnError)
+	account := fs.String("account", config.DefaultAccount, "account label")
+	consumer := fs.String("consumer", "", "get_new_messages consumer (required)")
+	cursor := fs.Int64("cursor", 0, "cursor of a get_new_messages answer (required); acknowledges every message up to and including it")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *consumer == "" || *cursor <= 0 {
+		return errors.New("usage: telegram-mcp ack --consumer <name> --cursor <n> [--account name]")
+	}
+	if err := config.ValidateAccount(*account); err != nil {
+		return err
+	}
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		return err
+	}
+	cs, err := hub.Connect(ctx, hub.SocketPath(paths.DataDir, *account, version, true), 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer cs.Close()
+
+	stored, found, err := feed.Offset(ctx, paths.DB, *account, *consumer)
+	if err != nil {
+		return fmt.Errorf("read consumer %q: %w", *consumer, err)
+	}
+	if !found {
+		return fmt.Errorf("unknown consumer %q: it has never read with get_new_messages", *consumer)
+	}
+	if *cursor < stored {
+		return fmt.Errorf("cursor %d is behind consumer %q's acknowledged cursor %d; nothing changed", *cursor, *consumer, stored)
+	}
+	if err := dlclient.Ack(ctx, cs, *consumer, *cursor); err != nil {
+		return err
+	}
+	if stored, _, err = feed.Offset(ctx, paths.DB, *account, *consumer); err != nil {
+		return fmt.Errorf("read consumer %q after the ack: %w", *consumer, err)
+	}
+	out, err := json.Marshal(struct {
+		Consumer string `json:"consumer"`
+		Cursor   int64  `json:"cursor"`
+	}{*consumer, stored})
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(out))
 	return nil
 }
