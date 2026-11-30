@@ -12,6 +12,7 @@ import (
 
 	"github.com/itskamol/telegram-mcp-go/internal/feed"
 	"github.com/itskamol/telegram-mcp-go/internal/storage"
+	"github.com/itskamol/telegram-mcp-go/internal/tele"
 )
 
 // callTool calls a tool and decodes its answer; a tool error comes back as
@@ -140,5 +141,135 @@ func TestAddressedWaitSleepsThroughOtherPeople(t *testing.T) {
 	b := wakeResult(t, done)
 	if len(b.Messages) != 0 || b.Pending != 3 || b.Cursor != 0 {
 		t.Fatalf("got %+v, want no messages, pending 3, cursor 0", b)
+	}
+}
+
+// Each kind of message for this account ends an addressed wait, and the
+// batch brings the quiet messages before it as context.
+func TestAddressedWaitEndsForTheAccount(t *testing.T) {
+	for name, store := range map[string]func(*testing.T, *Feed){
+		"mention":   func(t *testing.T, fd *Feed) { groupMsg(t, fd, 3, 11, feed.Record{MentionsMe: true}) },
+		"reply":     func(t *testing.T, fd *Feed) { groupMsg(t, fd, 3, 11, feed.Record{ReplyToMe: true}) },
+		"wake_from": func(t *testing.T, fd *Feed) { groupMsg(t, fd, 3, 99, feed.Record{}) },
+		"private": func(t *testing.T, fd *Feed) {
+			if _, err := fd.Store.UpsertRecord(context.Background(), storage.KindUser, 0,
+				feed.Record{Message: tele.Message{ChatID: 11, ID: 3, FromID: 11, Text: "hi"}}, int(time.Now().Unix())); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fd, clock, cs := addressedFeed(t)
+			groupMsg(t, fd, 1, 11, feed.Record{})
+			groupMsg(t, fd, 2, 12, feed.Record{})
+			done := waitNew(t, cs, map[string]any{"consumer": "c", "wait_seconds": 10})
+			armed(t, clock)
+			store(t, fd)
+			b := wakeResult(t, done)
+			if len(b.Messages) != 3 || b.Pending != 0 {
+				t.Fatalf("got %+v, want the 3 pending messages", b)
+			}
+			for i, m := range b.Messages {
+				if m.ID != i+1 || m.Wakes != (i == 2) {
+					t.Errorf("message %d: %+v", i, m)
+				}
+			}
+		})
+	}
+}
+
+// A waking message beyond the limit still ends the wait; the batch starts
+// with the quiet messages before it.
+func TestWakingMessageBeyondTheLimitEndsAWait(t *testing.T) {
+	fd, clock, cs := addressedFeed(t)
+	groupMsg(t, fd, 1, 11, feed.Record{})
+	groupMsg(t, fd, 2, 12, feed.Record{})
+	done := waitNew(t, cs, map[string]any{"consumer": "c", "wait_seconds": 10, "limit": 1})
+	armed(t, clock)
+	groupMsg(t, fd, 3, 11, feed.Record{MentionsMe: true})
+	if b := wakeResult(t, done); len(b.Messages) != 1 || b.Messages[0].ID != 1 || b.Messages[0].Wakes {
+		t.Fatalf("got %+v", b)
+	}
+}
+
+// The account's own messages in a private chat are not addressed to it.
+func TestOwnPrivateMessageDoesNotWake(t *testing.T) {
+	fd, clock, cs := addressedFeed(t)
+	if _, err := fd.Store.UpsertRecord(context.Background(), storage.KindUser, 0,
+		feed.Record{Message: tele.Message{ChatID: 11, ID: 1, Out: true, Text: "mine"}}, int(time.Now().Unix())); err != nil {
+		t.Fatal(err)
+	}
+	done := waitNew(t, cs, map[string]any{"consumer": "c", "wait_seconds": 10})
+	armed(t, clock)
+	clock.fire <- time.Time{}
+	if b := wakeResult(t, done); len(b.Messages) != 0 || b.Pending != 1 {
+		t.Fatalf("got %+v", b)
+	}
+}
+
+// The wake filter only decides what ends a wait: a read without one gets
+// the quiet messages, and acknowledging them moves the cursor past them.
+func TestQuietMessagesAreReadAndAcknowledged(t *testing.T) {
+	fd, clock, cs := addressedFeed(t)
+	groupMsg(t, fd, 1, 11, feed.Record{})
+	groupMsg(t, fd, 2, 12, feed.Record{})
+
+	b := wakeResult(t, waitNew(t, cs, map[string]any{"consumer": "c"}))
+	if len(b.Messages) != 2 || b.Messages[0].Wakes || b.Messages[1].Wakes || b.Pending != 0 {
+		t.Fatalf("read without a wait: %+v", b)
+	}
+
+	// Acknowledged quiet messages are gone, so nothing is pending.
+	done := waitNew(t, cs, map[string]any{"consumer": "c", "ack_cursor": b.Cursor, "wait_seconds": 10})
+	armed(t, clock)
+	clock.fire <- time.Time{}
+	if after := wakeResult(t, done); len(after.Messages) != 0 || after.Pending != 0 || after.Cursor != b.Cursor {
+		t.Fatalf("after ack: %+v, cursor was %d", after, b.Cursor)
+	}
+}
+
+func TestEditThatAddressesTheAccountEndsAWait(t *testing.T) {
+	fd, clock, cs := addressedFeed(t)
+	groupMsg(t, fd, 1, 11, feed.Record{})
+	done := waitNew(t, cs, map[string]any{"consumer": "c", "wait_seconds": 10})
+	armed(t, clock)
+	edit := feed.Record{MentionsMe: true}
+	edit.EditDate = int(time.Now().Unix())
+	groupMsg(t, fd, 1, 11, edit)
+	if b := wakeResult(t, done); len(b.Messages) != 1 || !b.Messages[0].Wakes {
+		t.Fatalf("got %+v", b)
+	}
+}
+
+// The read filter applies first: a message it skips neither wakes nor
+// counts as pending.
+func TestReadFilterAppliesBeforeTheWakeFilter(t *testing.T) {
+	fd, clock, cs := addressedFeed(t)
+	if _, errText := callTool(t, cs, "set_feed_filter", map[string]any{"consumer": "c", "direction": "in"}); errText != "" {
+		t.Fatal(errText)
+	}
+	own := feed.Record{MentionsMe: true}
+	own.Out = true
+	groupMsg(t, fd, 1, 99, own)
+	groupMsg(t, fd, 2, 11, feed.Record{})
+	done := waitNew(t, cs, map[string]any{"consumer": "c", "wait_seconds": 10})
+	armed(t, clock)
+	clock.fire <- time.Time{}
+	if b := wakeResult(t, done); len(b.Messages) != 0 || b.Pending != 1 {
+		t.Fatalf("got %+v, want only the incoming quiet message pending", b)
+	}
+}
+
+// A consumer that never set a wake filter wakes for every message, as
+// before.
+func TestExistingConsumerWakesForEverything(t *testing.T) {
+	clock := newFakeClock()
+	fd := waitFeed(t, clock)
+	cs := connectFeed(t, Policy{MaxDelete: 20}, fd)
+	done := waitNew(t, cs, map[string]any{"consumer": "c", "wait_seconds": 10})
+	armed(t, clock)
+	groupMsg(t, fd, 1, 11, feed.Record{})
+	if b := wakeResult(t, done); len(b.Messages) != 1 || !b.Messages[0].Wakes {
+		t.Fatalf("got %+v", b)
 	}
 }
