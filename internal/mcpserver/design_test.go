@@ -350,6 +350,25 @@ func TestGetMeExposesVersion(t *testing.T) {
 	}
 }
 
+// get_me's uptime lets an agent tell that the server restarted under it.
+func TestGetMeReportsUptime(t *testing.T) {
+	desc := toolNames(t, connect(t, Policy{MaxDelete: 20}))["get_me"].Description
+	if !strings.Contains(desc, "uptime") {
+		t.Errorf("get_me description does not mention uptime: %q", desc)
+	}
+	start := time.Now().Add(-90 * time.Second)
+	s := &Server{svc: &tele.Service{SelfID: 1, Me: tele.Me{Name: "K"}}, started: start}
+	_, out, err := s.getMe(context.Background(), nil, noInput{})
+	if err != nil || out.UptimeSeconds < 90 || out.UptimeSeconds > 100 || out.Started != start.Format(time.RFC3339) {
+		t.Errorf("get_me answer: %+v %v, want uptime about 90 s", out, err)
+	}
+	// A server built without a start time reports the process's.
+	s.started = time.Time{}
+	if _, out, _ = s.getMe(context.Background(), nil, noInput{}); out.Started == "" || out.UptimeSeconds < 0 || out.UptimeSeconds > 3600 {
+		t.Errorf("without a start time: %+v", out)
+	}
+}
+
 // Editing a message to the text it already has is what a retry after a
 // timeout does; Telegram answers MESSAGE_NOT_MODIFIED, which is success.
 func TestEditToSameTextSucceeds(t *testing.T) {

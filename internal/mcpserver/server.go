@@ -65,7 +65,13 @@ type Server struct {
 	// downloads runs download_media jobs; shared by every server of the
 	// process, so one message is never downloaded twice at once.
 	downloads *Downloads
+	// started is when this process started; get_me reports the uptime.
+	started time.Time
 }
+
+// processStart is taken once per process: New runs for every server of
+// the process, and a restart of any of them is a restart of this one.
+var processStart = time.Now()
 
 // access is what a tool may change; it sets the MCP annotations.
 type access int
@@ -85,7 +91,7 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 	if dl == nil {
 		dl = NewDownloads(context.Background())
 	}
-	s := &Server{svc: svc, policy: policy, audit: auditLog, feed: fd, version: version, downloads: dl}
+	s := &Server{svc: svc, policy: policy, audit: auditLog, feed: fd, version: version, downloads: dl, started: processStart}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "telegram-mcp", Version: version}, nil)
 	roots := strings.Join(policy.AllowedRoots, ", ")
 
@@ -93,8 +99,9 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 	// session (seen in Claude Code after an upgrade and a reconnect), so this
 	// description carries its version and the answer the running one.
 	add(srv, "get_me", "Get Me", readTelegram,
-		"Return the logged-in account (id, name, username), the current local time and the running server version; "+
-			"message dates use the same time zone. These tool definitions come from telegram-mcp "+version+": if the "+
+		"Return the logged-in account (id, name, username), the current local time, the running server version and its "+
+			"uptime (started, uptime_seconds): an uptime shorter than you expect means the server restarted (a feed consumer's "+
+			"state survives; set_feed_filter with only its name shows it). Message dates use the same time zone.These tool definitions come from telegram-mcp "+version+": if the "+
 			"answer's version differs, the tool list in this session is stale and may lack parameters the server has. "+
 			"Tell the user; a new session loads the current list, a reconnect may not.", s.getMe)
 	add(srv, "list_chats", "List Chats", readTelegram,
@@ -312,6 +319,9 @@ type meOut struct {
 	Username string `json:"username,omitempty"`
 	Now      string `json:"now" jsonschema:"current local time with UTC offset"`
 	Version  string `json:"version" jsonschema:"version of the running telegram-mcp server"`
+	Started  string `json:"started" jsonschema:"when the running server process started, local time with UTC offset"`
+	// Never left out, so a fresh start reads as 0.
+	UptimeSeconds int64 `json:"uptime_seconds" jsonschema:"seconds since the server process started"`
 }
 
 func (s *Server) getMe(ctx context.Context, _ *mcp.CallToolRequest, _ noInput) (*mcp.CallToolResult, meOut, error) {
@@ -319,8 +329,13 @@ func (s *Server) getMe(ctx context.Context, _ *mcp.CallToolRequest, _ noInput) (
 	if err != nil {
 		return nil, meOut{}, err
 	}
-	return nil, meOut{ID: s.svc.SelfID, Name: me.Name, Username: me.Username, Now: time.Now().Format(time.RFC3339),
-		Version: s.version}, nil
+	started := s.started
+	if started.IsZero() {
+		started = processStart
+	}
+	now := time.Now()
+	return nil, meOut{ID: s.svc.SelfID, Name: me.Name, Username: me.Username, Now: now.Format(time.RFC3339),
+		Version: s.version, Started: started.Format(time.RFC3339), UptimeSeconds: int64(now.Sub(started).Seconds())}, nil
 }
 
 type listChatsIn struct {
