@@ -247,7 +247,9 @@ chooses its chats with `set_feed_filter` (see Filters below).
   - a wait that ends with no waking message returns no messages and
     `pending: n`, the number of quiet messages waiting, and the cursor does
     not move;
-  - every message carries `wakes: true|false`.
+  - every message carries `wakes: true|false`;
+  - a pending loss (`gap`, `lost`) ends a wait, or a settle, at once under
+    any wake filter: a loss must reach the agent even when nothing wakes.
 
   Acknowledging a batch moves the cursor past its quiet messages too.
   `telegram-mcp watch` follows the same wake filter.
@@ -314,7 +316,8 @@ chooses its chats with `set_feed_filter` (see Filters below).
   buffer first; when it is not there, the server fetches it from Telegram
   once (2-second timeout, remembered for later replies to it). A fetch
   that fails, times out or meets a flood wait is not retried or waited
-  out; after a timeout or flood wait no target is fetched for 30 seconds.
+  out; after a timeout or flood wait no target is fetched for 30 seconds,
+  and a target whose fetch failed is not tried again for a minute.
   Then `reply` holds only its `id` and `reply_to_me` is false. A message in a forum topic is not a reply unless
   it replies inside the topic. Messages buffered by an older version read
   as not addressed.

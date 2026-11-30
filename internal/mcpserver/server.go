@@ -101,7 +101,7 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 	add(srv, "get_me", "Get Me", readTelegram,
 		"Return the logged-in account (id, name, username), the current local time, the running server version and its "+
 			"uptime (started, uptime_seconds): an uptime shorter than you expect means the server restarted (a feed consumer's "+
-			"state survives; set_feed_filter with only its name shows it). Message dates use the same time zone.These tool definitions come from telegram-mcp "+version+": if the "+
+			"state survives; set_feed_filter with only its name shows it). Message dates use the same time zone. These tool definitions come from telegram-mcp "+version+": if the "+
 			"answer's version differs, the tool list in this session is stale and may lack parameters the server has. "+
 			"Tell the user; a new session loads the current list, a reconnect may not.", s.getMe)
 	add(srv, "list_chats", "List Chats", readTelegram,
@@ -167,7 +167,8 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"wait_seconds you get everything pending; with it, the call returns once a waking message is pending, "+
 				"and the batch holds every pending message in order, quiet ones included as context. Each message says "+
 				"wakes=true or false. A wait that ends with no waking message returns no messages and pending=n, the "+
-				"number of quiet messages waiting, and the cursor stays where it was. "+
+				"number of quiet messages waiting, and the cursor stays where it was. A pending loss (gap, lost) ends a wait "+
+				"or a settle at once under any wake filter, so you always hear of it. "+
 				"settle_seconds (with wait_seconds only) gathers a burst: after the first waking message the call keeps "+
 				"collecting until no new message of the consumer's chats, waking or quiet, has arrived for that long, "+
 				"and still returns by the end of wait_seconds. "+
@@ -186,8 +187,8 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 				"never come back, even ones the old filter skipped, so read those with list_messages. "+
 				"wake chooses what ends a get_new_messages wait: all (default) or addressed (mentions_me, reply_to_me, or "+
 				"any incoming private-chat message; in Saved Messages that is every message). wake_from lists sender ids "+
-				"whose messages always wake. The wake filter never hides a message from a read; telegram-mcp watch does "+
-				"not follow it yet.", s.setFeedFilter)
+				"whose messages always wake. The wake filter never hides a message from a read, and a pending loss (gap, "+
+				"lost) ends a wait under any wake filter; telegram-mcp watch follows the wake filter too.", s.setFeedFilter)
 	}
 	if policy.ReadOnly {
 		return srv
