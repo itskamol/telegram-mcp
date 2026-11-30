@@ -34,11 +34,13 @@ type Telegram struct {
 	requests []bin.Encoder
 	fail     map[uint32]error
 	parts    map[int64]map[int][]byte // uploaded file id -> part -> bytes
+	byRandom map[int64]*tg.Message    // sendMedia random id -> the message it posted
 }
 
 // New returns a fake account logged in as self.
 func New(self *tg.User) *Telegram {
-	return &Telegram{self: self, users: []*tg.User{self}, fail: map[uint32]error{}, parts: map[int64]map[int][]byte{}}
+	return &Telegram{self: self, users: []*tg.User{self}, fail: map[uint32]error{},
+		parts: map[int64]map[int][]byte{}, byRandom: map[int64]*tg.Message{}}
 }
 
 // Self is the logged-in user.
@@ -194,11 +196,16 @@ func (f *Telegram) answer(in bin.Encoder) (bin.Encoder, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Like Telegram, a repeated random id gets the message it already sent.
+		if m, ok := f.byRandom[req.RandomID]; ok {
+			return f.sent(m, req.RandomID), nil
+		}
 		media, err := f.uploadedMedia(req.Media)
 		if err != nil {
 			return nil, err
 		}
 		m := f.post(p, &tg.Message{Message: req.Message, Entities: req.Entities, Media: media, ReplyTo: replyHeader(req.ReplyTo)})
+		f.byRandom[req.RandomID] = m
 		return f.sent(m, req.RandomID), nil
 	}
 	return nil, fmt.Errorf("teletest: no answer scripted for %T", in)
