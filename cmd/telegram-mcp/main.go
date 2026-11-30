@@ -63,11 +63,13 @@ Usage:
   telegram-mcp update [--check] [--version v0.9.2]   replace this binary with a release
   telegram-mcp version
 
-watch prints one JSON line per chat with new or edited messages, ids only:
-  {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1}
+watch prints one JSON line per chat with new or edited messages that the
+consumer's wake filter wakes on, ids only:
+  {"chat_id":-1004325193310,"first_id":1142,"last_id":1143,"count":2,"edits":1,"quiet":3}
 first_id and last_id are Telegram message ids, not get_new_messages
-cursors; edits says how many of count are edits of earlier messages. watch never acknowledges anything: read and ack with
-get_new_messages for the same consumer. Messages left unacknowledged for
+cursors; edits says how many of count are edits of earlier messages; quiet
+counts the chat's pending messages that do not wake. watch never acknowledges anything: read and ack with
+get_new_messages for the same consumer. Waking messages left unacknowledged for
 5 minutes are announced again. It runs until stopped (Ctrl-C, SIGTERM or
 SIGALRM) or until its output is closed.
 
