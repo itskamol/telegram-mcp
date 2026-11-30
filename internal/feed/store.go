@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS feed_messages (
 	seq         INTEGER NOT NULL,
 	body        TEXT    NOT NULL,
 	out         INTEGER NOT NULL DEFAULT 0,
+	mentions_me INTEGER NOT NULL DEFAULT 0,
+	reply_to_me INTEGER NOT NULL DEFAULT 0,
+	from_id     INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (account, chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS feed_messages_seq ON feed_messages (account, seq);
@@ -63,7 +66,7 @@ CREATE TABLE IF NOT EXISTS feed_dead_letters (
 // Item is one buffered message as get_new_messages returns it.
 type Item struct {
 	Seq int64 `json:"seq" jsonschema:"position in the buffer, one counter across all chats and edits; not a message id"`
-	tele.Message
+	Record
 }
 
 // Directions a consumer can read: messages to this account, its own
@@ -113,6 +116,11 @@ var added = []struct{ table, column, ddl, fill string }{
 	// Consumers from before the column keep reading as they did.
 	{"feed_consumers", "chats_chosen", `ALTER TABLE feed_consumers ADD COLUMN chats_chosen INTEGER NOT NULL DEFAULT 0`,
 		`UPDATE feed_consumers SET chats_chosen = 1`},
+	// What a wake filter queries. Rows buffered before read as false and
+	// are not backfilled.
+	{"feed_messages", "mentions_me", `ALTER TABLE feed_messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0`, ""},
+	{"feed_messages", "reply_to_me", `ALTER TABLE feed_messages ADD COLUMN reply_to_me INTEGER NOT NULL DEFAULT 0`, ""},
+	{"feed_messages", "from_id", `ALTER TABLE feed_messages ADD COLUMN from_id INTEGER NOT NULL DEFAULT 0`, ""},
 }
 
 // NewStore creates the tables if needed and adds columns that older
@@ -251,10 +259,15 @@ func filterOf(chats, direction string) (Filter, error) {
 	return f, nil
 }
 
-// Upsert stores a new message or a newer edit of one and reports whether
-// the buffer changed. Redelivery of the same version changes nothing and
-// takes no seq.
+// Upsert stores a message without feed context; see UpsertRecord.
 func (s *Store) Upsert(ctx context.Context, peerKind string, topicID int, m tele.Message, dateUnix int) (bool, error) {
+	return s.UpsertRecord(ctx, peerKind, topicID, Record{Message: m}, dateUnix)
+}
+
+// UpsertRecord stores a new message or a newer edit of one and reports
+// whether the buffer changed. Redelivery of the same version changes
+// nothing and takes no seq.
+func (s *Store) UpsertRecord(ctx context.Context, peerKind string, topicID int, m Record, dateUnix int) (bool, error) {
 	body, err := json.Marshal(m)
 	if err != nil {
 		return false, err
@@ -271,12 +284,15 @@ func (s *Store) Upsert(ctx context.Context, peerKind string, topicID int, m tele
 	}
 	next++
 	res, err := tx.ExecContext(ctx, `
-		INSERT INTO feed_messages (account, chat_id, message_id, peer_kind, topic_id, date_unix, edit_date, seq, body, out)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO feed_messages (account, chat_id, message_id, peer_kind, topic_id, date_unix, edit_date, seq, body, out,
+			mentions_me, reply_to_me, from_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (account, chat_id, message_id) DO UPDATE
-			SET body = excluded.body, edit_date = excluded.edit_date, seq = excluded.seq
+			SET body = excluded.body, edit_date = excluded.edit_date, seq = excluded.seq,
+				mentions_me = excluded.mentions_me, reply_to_me = excluded.reply_to_me, from_id = excluded.from_id
 			WHERE excluded.edit_date > feed_messages.edit_date`,
-		s.account, m.ChatID, m.ID, peerKind, topicID, dateUnix, m.EditDate, next, string(body), m.Out)
+		s.account, m.ChatID, m.ID, peerKind, topicID, dateUnix, m.EditDate, next, string(body), m.Out,
+		m.MentionsMe, m.ReplyToMe, m.FromID)
 	if err != nil {
 		return false, err
 	}
@@ -287,6 +303,24 @@ func (s *Store) Upsert(ctx context.Context, peerKind string, topicID int, m tele
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// Get returns one buffered message, if it is there.
+func (s *Store) Get(ctx context.Context, chatID int64, messageID int) (Record, bool, error) {
+	var body string
+	err := s.db.SQL.QueryRowContext(ctx, `SELECT body FROM feed_messages WHERE account = ? AND chat_id = ? AND message_id = ?`,
+		s.account, chatID, messageID).Scan(&body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, false, nil
+	}
+	if err != nil {
+		return Record{}, false, err
+	}
+	var r Record
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		return Record{}, false, err
+	}
+	return r, true, nil
 }
 
 func (s *Store) counter(ctx context.Context, tx *sql.Tx) (int64, error) {
@@ -378,7 +412,7 @@ func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int
 			rows.Close()
 			return Batch{}, err
 		}
-		if err := json.Unmarshal([]byte(body), &it.Message); err != nil {
+		if err := json.Unmarshal([]byte(body), &it.Record); err != nil {
 			rows.Close()
 			return Batch{}, err
 		}
