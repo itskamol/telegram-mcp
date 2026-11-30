@@ -21,13 +21,13 @@ type Record struct {
 	MentionsMe  bool           `json:"mentions_me" jsonschema:"Telegram marks the message as mentioning this account, or it names the account's id or username"`
 	ReplyToMe   bool           `json:"reply_to_me" jsonschema:"the replied-to message was sent by this account"`
 	AddressedTo []tele.Mention `json:"addressed_to,omitempty" jsonschema:"users mentioned plus the author of the replied-to message; in a private chat every incoming message lists this account"`
-	Reply       *Reply         `json:"reply,omitempty" jsonschema:"the replied-to message; only its id when it is not in the buffer"`
+	Reply       *Reply         `json:"reply,omitempty" jsonschema:"the replied-to message; only its id when neither the buffer nor Telegram could give it"`
 	// PreviousText is set only on an edit whose earlier version is still
 	// in the buffer; no diff is computed.
 	PreviousText string `json:"previous_text,omitempty" jsonschema:"on an edit, the first 500 characters of the text before it, when the earlier version was buffered"`
 }
 
-// Reply is what a reply's target says, from the buffer.
+// Reply is what a reply's target says, from the buffer or fetched.
 type Reply struct {
 	ID       int    `json:"id"`
 	FromID   int64  `json:"from_id,omitempty"`
@@ -44,8 +44,9 @@ const (
 )
 
 // ingest builds the record of one message from a Telegram update. Finding
-// the reply target is best effort: a miss or a failed lookup leaves only
-// its id, so context never delays or loses the message.
+// the reply target is best effort: the buffer, else one bounded fetch; a
+// miss or a failed lookup leaves only its id, so context never delays the
+// message beyond that fetch's timeout or loses it.
 func (h *Handler) ingest(ctx context.Context, m *tg.Message, kind string, e tg.Entities) (Record, bool, error) {
 	x, ok, err := h.Service.Convert(ctx, m, e)
 	if err != nil || !ok {
@@ -67,7 +68,7 @@ func (h *Handler) ingest(ctx context.Context, m *tg.Message, kind string, e tg.E
 	if x.ReplyTo != 0 { // a message that only points at its forum topic has none
 		r.Reply = &Reply{ID: x.ReplyTo}
 		if h.sameChat(m) {
-			if t, found, err := h.Store.Get(ctx, x.ChatID, x.ReplyTo); err == nil && found {
+			if t, found := h.replyTarget(ctx, x.ChatID, x.ReplyTo); found {
 				r.Reply = replyOf(t)
 				author := tele.Mention{ID: t.FromID}
 				if t.Out || t.FromID == me.ID {

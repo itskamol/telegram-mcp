@@ -256,8 +256,11 @@ chooses its chats with `set_feed_filter` (see Filters below).
   lists the account. A reply carries `reply` with the target's `id`,
   `from_id`, `from_name`, `media` and the first 200 characters of its
   `text`, photos and documents included. The target is looked up in the
-  buffer only: when it is not there, `reply` holds only its `id` and
-  `reply_to_me` is false. A message in a forum topic is not a reply unless
+  buffer first; when it is not there, the server fetches it from Telegram
+  once (2-second timeout, remembered for later replies to it). A fetch
+  that fails, times out or meets a flood wait is not retried or waited
+  out; after a timeout or flood wait no target is fetched for 30 seconds.
+  Then `reply` holds only its `id` and `reply_to_me` is false. A message in a forum topic is not a reply unless
   it replies inside the topic. Messages buffered by an older version read
   as not addressed.
 - **Topic filters fail closed**: a message whose forum topic cannot be told
