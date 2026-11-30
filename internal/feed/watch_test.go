@@ -503,3 +503,119 @@ func TestWatchAddressedIgnoresOtherPeoplesConversation(t *testing.T) {
 		t.Fatalf("notices %+v, want none for other people's conversation", got)
 	}
 }
+
+// A mention prints one line that counts the quiet messages read with it.
+func TestWatchMentionCountsQuietMessages(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	setWake(t, s, "pos", WakeAddressed)
+
+	r := startWatch(t, path, "pos", time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	addRecord(t, s, chatter(1))
+	addRecord(t, s, chatter(2))
+	addRecord(t, s, mention(3))
+	r.out.waitFor(t, 1)
+	time.Sleep(100 * time.Millisecond)
+	want := Notice{ChatID: watched, FirstID: 3, LastID: 3, Count: 1, Quiet: 2}
+	if got := r.out.notices(t); len(got) != 1 || got[0] != want {
+		t.Fatalf("notices %+v, want only %+v", got, want)
+	}
+}
+
+// With wake "all" the line is today's, with quiet 0.
+func TestWatchWakeAllPrintsQuietZero(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	r := startWatch(t, path, "c", time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	addRecord(t, s, chatter(1))
+	r.out.waitFor(t, 1)
+	r.out.mu.Lock()
+	line := strings.TrimSpace(r.out.buf.String())
+	r.out.mu.Unlock()
+	if want := `{"chat_id":-1004325193310,"first_id":1,"last_id":1,"count":1,"edits":0,"quiet":0}`; line != want {
+		t.Fatalf("line %s, want %s", line, want)
+	}
+}
+
+// A stale waking batch is announced again until it is acknowledged; quiet
+// messages alone never are.
+func TestWatchReannouncesOnlyWakingBatches(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	setWake(t, s, "pos", WakeAddressed)
+	r := startWatch(t, path, "pos", 150*time.Millisecond)
+	time.Sleep(60 * time.Millisecond)
+	addRecord(t, s, chatter(1))
+	addRecord(t, s, mention(2))
+
+	got := r.out.waitFor(t, 2)
+	if got[0] != got[1] || got[0].FirstID != 2 || got[0].Quiet != 1 {
+		t.Fatalf("reminder %+v, want the mention again", got)
+	}
+	b, _ := s.Fetch(context.Background(), "pos", 0, 10)
+	if _, err := s.Fetch(context.Background(), "pos", b.Cursor, 10); err != nil { // ack
+		t.Fatal(err)
+	}
+	addRecord(t, s, chatter(3)) // quiet and never acknowledged
+	time.Sleep(100 * time.Millisecond)
+	n := len(r.out.notices(t))
+	time.Sleep(450 * time.Millisecond) // three times Stale
+	if m := len(r.out.notices(t)); m != n {
+		t.Fatalf("announced again after the ack, or for a quiet message: %+v", r.out.notices(t))
+	}
+}
+
+// A wake filter changed while watch runs applies at once, both ways: quiet
+// messages already pending wake a consumer switched to all.
+func TestWatchFollowsAWakeFilterChange(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	setWake(t, s, "pos", WakeAddressed)
+	r := startWatch(t, path, "pos", time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	addRecord(t, s, chatter(1))
+	time.Sleep(100 * time.Millisecond)
+	if got := r.out.notices(t); len(got) != 0 {
+		t.Fatalf("notices %+v before the change", got)
+	}
+
+	setWake(t, s, "pos", WakeAll)
+	got := r.out.waitFor(t, 1)
+	if got[0].FirstID != 1 || got[0].Count != 1 || got[0].Quiet != 0 {
+		t.Fatalf("notice %+v, want the pending message, now waking", got[0])
+	}
+
+	setWake(t, s, "pos", WakeAddressed)
+	time.Sleep(60 * time.Millisecond)
+	addRecord(t, s, chatter(2))
+	time.Sleep(150 * time.Millisecond)
+	if got := r.out.notices(t); len(got) != 1 {
+		t.Fatalf("notices %+v, want nothing for chatter after the change back", got)
+	}
+}
+
+// A database of a server older than the wake filter still announces.
+func TestWatchReadsDatabasesWithoutWakeColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	add(t, s, watched, 5, 0) // unacknowledged backlog
+	if _, err := db.SQL.Exec(`ALTER TABLE feed_consumers DROP COLUMN wake;
+		ALTER TABLE feed_consumers DROP COLUMN wake_from;
+		ALTER TABLE feed_messages DROP COLUMN mentions_me;
+		ALTER TABLE feed_messages DROP COLUMN reply_to_me;
+		ALTER TABLE feed_messages DROP COLUMN from_id;
+		INSERT INTO feed_consumers (account, name, committed, delivered) VALUES ('default', 'old', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	r := startWatch(t, path, "old", time.Hour)
+	if got := r.out.waitFor(t, 1); got[0].FirstID != 5 || got[0].Count != 1 {
+		t.Fatalf("notices %+v", got)
+	}
+}
