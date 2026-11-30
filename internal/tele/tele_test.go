@@ -273,22 +273,21 @@ func TestSendRequestNoPreview(t *testing.T) {
 
 func TestMarkReadUpTo(t *testing.T) {
 	ctx := context.Background()
-	inv := &teletest.Invoker{Reply: &tg.MessagesAffectedMessages{}}
-	s := &Service{API: tg.NewClient(inv)}
+	fake := teletest.New(&tg.User{ID: 1, Self: true})
+	fake.AddChat(&tg.Channel{ID: 5, AccessHash: 7, Megagroup: true})
+	s := &Service{API: tg.NewClient(fake)}
 	if err := s.MarkRead(ctx, Resolved{Input: &tg.InputPeerSelf{}}, 41); err != nil {
 		t.Fatal(err)
 	}
-	if req, ok := inv.Requests[0].(*tg.MessagesReadHistoryRequest); !ok || req.MaxID != 41 {
-		t.Errorf("private chat: %#v", inv.Requests[0])
+	if reqs := teletest.Recorded[*tg.MessagesReadHistoryRequest](fake); len(reqs) != 1 || reqs[0].MaxID != 41 {
+		t.Errorf("private chat: %#v", fake.Requests())
 	}
 
-	inv = &teletest.Invoker{Reply: &tg.BoolTrue{}}
-	s.API = tg.NewClient(inv)
 	if err := s.MarkRead(ctx, Resolved{Input: &tg.InputPeerChannel{ChannelID: 5, AccessHash: 7}}, 0); err != nil {
 		t.Fatal(err)
 	}
-	if req, ok := inv.Requests[0].(*tg.ChannelsReadHistoryRequest); !ok || req.MaxID != 0 {
-		t.Errorf("channel, whole chat: %#v", inv.Requests[0])
+	if reqs := teletest.Recorded[*tg.ChannelsReadHistoryRequest](fake); len(reqs) != 1 || reqs[0].MaxID != 0 {
+		t.Errorf("channel, whole chat: %#v", fake.Requests())
 	}
 }
 

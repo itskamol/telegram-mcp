@@ -159,8 +159,7 @@ func (f *Telegram) answer(in bin.Encoder) (bin.Encoder, error) {
 	case *tg.MessagesGetMessagesRequest:
 		return f.byID(nil, req.ID), nil
 	case *tg.ChannelsGetMessagesRequest:
-		p, err := f.peer(&tg.InputPeerChannel{ChannelID: req.Channel.(*tg.InputChannel).ChannelID,
-			AccessHash: req.Channel.(*tg.InputChannel).AccessHash})
+		p, err := f.channel(req.Channel)
 		if err != nil {
 			return nil, err
 		}
@@ -174,6 +173,16 @@ func (f *Telegram) answer(in bin.Encoder) (bin.Encoder, error) {
 		return f.sent(m, req.RandomID), nil
 	case *tg.MessagesForwardMessagesRequest:
 		return f.forward(req)
+	case *tg.MessagesReadHistoryRequest:
+		if _, err := f.peer(req.Peer); err != nil {
+			return nil, err
+		}
+		return &tg.MessagesAffectedMessages{}, nil
+	case *tg.ChannelsReadHistoryRequest:
+		if _, err := f.channel(req.Channel); err != nil {
+			return nil, err
+		}
+		return &tg.BoolTrue{}, nil
 	case *tg.UploadSaveFilePartRequest:
 		f.savePart(req.FileID, req.FilePart, req.Bytes)
 		return &tg.BoolTrue{}, nil
@@ -224,6 +233,15 @@ func (f *Telegram) peer(in tg.InputPeerClass) (tg.PeerClass, error) {
 		}
 	}
 	return nil, tgerr.New(400, "PEER_ID_INVALID")
+}
+
+// channel is peer for the channel form channels.* requests use.
+func (f *Telegram) channel(in tg.InputChannelClass) (tg.PeerClass, error) {
+	ch, ok := in.(*tg.InputChannel)
+	if !ok {
+		return nil, tgerr.New(400, "CHANNEL_INVALID")
+	}
+	return f.peer(&tg.InputPeerChannel{ChannelID: ch.ChannelID, AccessHash: ch.AccessHash})
 }
 
 func samePeer(a, b tg.PeerClass) bool {
