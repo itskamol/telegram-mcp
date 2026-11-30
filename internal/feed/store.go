@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS feed_consumers (
 	chat_ids  TEXT    NOT NULL DEFAULT '',
 	direction TEXT    NOT NULL DEFAULT 'both',
 	chats_chosen INTEGER NOT NULL DEFAULT 0,
+	wake      TEXT    NOT NULL DEFAULT 'all',
+	wake_from TEXT    NOT NULL DEFAULT '',
 	PRIMARY KEY (account, name)
 );
 CREATE TABLE IF NOT EXISTS feed_dead_letters (
@@ -77,10 +79,29 @@ const (
 	DirectionBoth = "both"
 )
 
-// Filter is what a consumer reads of the buffer.
+// Wake filters: what ends a wait. Every message wakes, or only one for
+// this account.
+const (
+	WakeAll       = "all"
+	WakeAddressed = "addressed"
+)
+
+// Filter is what a consumer reads of the buffer, and which of it wakes a
+// wait. The wake part never hides a message from a read.
 type Filter struct {
 	ChatIDs   []int64 `json:"chat_ids" jsonschema:"chats this consumer reads; empty means every watched chat"`
 	Direction string  `json:"direction" jsonschema:"in (messages to this account), out (its own) or both"`
+	Wake      string  `json:"wake" jsonschema:"what ends a wait: all, or addressed (mentions_me, reply_to_me or an incoming private-chat message)"`
+	WakeFrom  []int64 `json:"wake_from" jsonschema:"senders whose messages always end a wait"`
+}
+
+// FilterChange is a SetFilter call. A nil list or an empty string leaves
+// that part as it is.
+type FilterChange struct {
+	Chats     *[]int64 // empty means every buffered chat
+	Direction string
+	Wake      string
+	WakeFrom  *[]int64 // empty means no sender
 }
 
 // Batch is one get_new_messages answer.
@@ -139,6 +160,9 @@ var added = []struct{ table, column, ddl, fill string }{
 	{"feed_messages", "mentions_me", `ALTER TABLE feed_messages ADD COLUMN mentions_me INTEGER NOT NULL DEFAULT 0`, ""},
 	{"feed_messages", "reply_to_me", `ALTER TABLE feed_messages ADD COLUMN reply_to_me INTEGER NOT NULL DEFAULT 0`, ""},
 	{"feed_messages", "from_id", `ALTER TABLE feed_messages ADD COLUMN from_id INTEGER NOT NULL DEFAULT 0`, ""},
+	// Existing consumers keep waking for every message.
+	{"feed_consumers", "wake", `ALTER TABLE feed_consumers ADD COLUMN wake TEXT NOT NULL DEFAULT 'all'`, ""},
+	{"feed_consumers", "wake_from", `ALTER TABLE feed_consumers ADD COLUMN wake_from TEXT NOT NULL DEFAULT ''`, ""},
 }
 
 // NewStore creates the tables if needed and adds columns that older
@@ -198,7 +222,15 @@ const inDirection = `(? = 'both' OR out = (? = 'out'))`
 // direction, so bringing those back would mean delivering everything
 // after them again.
 func (s *Store) SetFilter(ctx context.Context, consumer string, chats *[]int64, direction string) (Filter, int64, error) {
-	if err := CheckDirection(direction); err != nil {
+	return s.ChangeFilter(ctx, consumer, FilterChange{Chats: chats, Direction: direction})
+}
+
+// ChangeFilter is SetFilter with the wake filter too.
+func (s *Store) ChangeFilter(ctx context.Context, consumer string, c FilterChange) (Filter, int64, error) {
+	if err := CheckDirection(c.Direction); err != nil {
+		return Filter{}, 0, err
+	}
+	if err := CheckWake(c.Wake); err != nil {
 		return Filter{}, 0, err
 	}
 	tx, err := s.db.SQL.BeginTx(ctx, nil)
@@ -210,33 +242,41 @@ func (s *Store) SetFilter(ctx context.Context, consumer string, chats *[]int64, 
 		s.account, consumer); err != nil {
 		return Filter{}, 0, err
 	}
-	if chats != nil {
-		list := ""
-		if len(*chats) > 0 {
-			b, err := json.Marshal(*chats)
-			if err != nil {
-				return Filter{}, 0, err
-			}
-			list = string(b)
+	set := func(column string, v any) error {
+		_, err := tx.ExecContext(ctx, `UPDATE feed_consumers SET `+column+` = ? WHERE account = ? AND name = ?`,
+			v, s.account, consumer)
+		return err
+	}
+	if c.Chats != nil {
+		if err := set("chat_ids", idList(*c.Chats)); err != nil {
+			return Filter{}, 0, err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE feed_consumers SET chat_ids = ?, chats_chosen = 1 WHERE account = ? AND name = ?`,
-			list, s.account, consumer); err != nil {
+		if err := set("chats_chosen", 1); err != nil {
 			return Filter{}, 0, err
 		}
 	}
-	if direction != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE feed_consumers SET direction = ? WHERE account = ? AND name = ?`,
-			direction, s.account, consumer); err != nil {
+	if c.Direction != "" {
+		if err := set("direction", c.Direction); err != nil {
+			return Filter{}, 0, err
+		}
+	}
+	if c.Wake != "" {
+		if err := set("wake", c.Wake); err != nil {
+			return Filter{}, 0, err
+		}
+	}
+	if c.WakeFrom != nil {
+		if err := set("wake_from", idList(*c.WakeFrom)); err != nil {
 			return Filter{}, 0, err
 		}
 	}
 	var committed int64
-	var list, dir string
-	if err := tx.QueryRowContext(ctx, `SELECT committed, chat_ids, direction FROM feed_consumers WHERE account = ? AND name = ?`,
-		s.account, consumer).Scan(&committed, &list, &dir); err != nil {
+	var row filterRow
+	if err := tx.QueryRowContext(ctx, `SELECT committed, `+filterColumns+` FROM feed_consumers WHERE account = ? AND name = ?`,
+		s.account, consumer).Scan(append([]any{&committed}, row.dest()...)...); err != nil {
 		return Filter{}, 0, err
 	}
-	f, err := filterOf(list, dir)
+	f, err := row.filter()
 	if err != nil {
 		return Filter{}, 0, err
 	}
@@ -265,14 +305,47 @@ func CheckDirection(d string) error {
 	return fmt.Errorf("direction must be %s, %s or %s", DirectionIn, DirectionOut, DirectionBoth)
 }
 
-// filterOf decodes a consumer's stored chat list and direction.
-func filterOf(chats, direction string) (Filter, error) {
-	f := Filter{ChatIDs: []int64{}, Direction: direction}
-	if chats == "" {
-		return f, nil
+// CheckWake accepts a wake filter, or "" for "leave it as it is".
+func CheckWake(w string) error {
+	switch w {
+	case "", WakeAll, WakeAddressed:
+		return nil
 	}
-	if err := json.Unmarshal([]byte(chats), &f.ChatIDs); err != nil {
-		return Filter{}, fmt.Errorf("consumer chat_ids: %w", err)
+	return fmt.Errorf("wake must be %s or %s", WakeAll, WakeAddressed)
+}
+
+// idList stores a list of ids as a JSON array, or "" when it is empty.
+func idList(ids []int64) string {
+	if len(ids) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(ids) // a list of integers always encodes
+	return string(b)
+}
+
+// filterColumns are a consumer's filter as filterRow scans them.
+const filterColumns = `chat_ids, direction, wake, wake_from`
+
+// filterRow is a consumer's filter as stored; a consumer without a row
+// reads every chat, both directions, and wakes for every message.
+type filterRow struct{ chats, direction, wake, wakeFrom string }
+
+func newFilterRow() filterRow { return filterRow{direction: DirectionBoth, wake: WakeAll} }
+
+func (r *filterRow) dest() []any { return []any{&r.chats, &r.direction, &r.wake, &r.wakeFrom} }
+
+// filter decodes the stored lists.
+func (r filterRow) filter() (Filter, error) {
+	f := Filter{ChatIDs: []int64{}, Direction: r.direction, Wake: r.wake, WakeFrom: []int64{}}
+	if r.chats != "" {
+		if err := json.Unmarshal([]byte(r.chats), &f.ChatIDs); err != nil {
+			return Filter{}, fmt.Errorf("consumer chat_ids: %w", err)
+		}
+	}
+	if r.wakeFrom != "" {
+		if err := json.Unmarshal([]byte(r.wakeFrom), &f.WakeFrom); err != nil {
+			return Filter{}, fmt.Errorf("consumer wake_from: %w", err)
+		}
 	}
 	return f, nil
 }
@@ -402,13 +475,14 @@ func (s *Store) Fetch(ctx context.Context, consumer string, ack int64, limit int
 	defer tx.Rollback() //nolint:errcheck // no-op after Commit
 
 	var committed, delivered, pruned int64
-	chats, direction := "", DirectionBoth
-	err = tx.QueryRowContext(ctx, `SELECT committed, delivered, chat_ids, direction FROM feed_consumers WHERE account = ? AND name = ?`,
-		s.account, consumer).Scan(&committed, &delivered, &chats, &direction)
+	row := newFilterRow()
+	err = tx.QueryRowContext(ctx, `SELECT committed, delivered, `+filterColumns+` FROM feed_consumers WHERE account = ? AND name = ?`,
+		s.account, consumer).Scan(append([]any{&committed, &delivered}, row.dest()...)...)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Batch{}, err
 	}
-	filter, err := filterOf(chats, direction)
+	chats, direction := row.chats, row.direction
+	filter, err := row.filter()
 	if err != nil {
 		return Batch{}, err
 	}

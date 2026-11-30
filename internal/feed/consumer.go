@@ -114,8 +114,8 @@ func (c *Consumers) mayRead(ctx context.Context, consumer string) error {
 	return nil
 }
 
-// SetFilter changes what a consumer reads; see Store.SetFilter. Chats
-// must already be resolved and inside the scope.
-func (c *Consumers) SetFilter(ctx context.Context, consumer string, chats *[]int64, direction string) (Filter, int64, error) {
-	return c.store.SetFilter(ctx, consumer, chats, direction)
+// SetFilter changes what a consumer reads and what wakes it; see
+// Store.SetFilter. Chats must already be resolved and inside the scope.
+func (c *Consumers) SetFilter(ctx context.Context, consumer string, change FilterChange) (Filter, int64, error) {
+	return c.store.ChangeFilter(ctx, consumer, change)
 }
