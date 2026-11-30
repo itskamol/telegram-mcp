@@ -61,7 +61,8 @@ type Request struct {
 }
 
 // Next acknowledges up to r.Ack, then returns the consumer's next batch,
-// waiting as r asks. A wait that ends with nothing returns an empty batch;
+// waiting as r asks; a pending loss (Batch.Gap) ends the wait like a
+// message does. A wait that ends with nothing returns an empty batch;
 // a cancelled one returns the context's error.
 func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch, error) {
 	if err := c.mayRead(ctx, consumer); err != nil {
@@ -79,7 +80,7 @@ func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch
 		// would not wake this wait.
 		changed := c.store.Changed()
 		b, err := c.store.Fetch(ctx, consumer, r.Ack, limit)
-		if err != nil || len(b.Items) > 0 || wait == 0 {
+		if err != nil || len(b.Items) > 0 || b.Gap || wait == 0 {
 			return b, err
 		}
 		if timeout == nil {
