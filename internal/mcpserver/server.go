@@ -173,8 +173,13 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 			"Choose what a get_new_messages consumer reads: chat_ids (some of the watched chats, [] for all) and direction "+
 				"(in: messages to this account, out: its own, both). With watch_all on, a new consumer reads nothing until "+
 				"chat_ids is set here ([] chooses every chat on purpose). The choice is saved for the consumer and also decides "+
-				"what telegram-mcp watch --consumer announces. Omitted fields keep their value; pass only consumer to see "+
-				"the current filter. A new filter applies after the consumer's acknowledged cursor: acknowledged messages "+
+				"what telegram-mcp watch --consumer announces. Omitted fields keep their value. Every answer shows the filter "+
+				"and the consumer's health; pass only consumer to read it, which changes nothing, acknowledges nothing and "+
+				"creates no consumer (use it after a restart or when a waiter died): cursor; pending, the messages waiting for "+
+				"the read filter over every batch (unlike the pending of a quiet wait); pending_waking, how many of them would "+
+				"end a wait; lost, what the next batch reports; last_read, when get_new_messages last ran for it; dead_letters, "+
+				"messages of the account that could not be buffered. Under watch_all the counts are 0 until chat_ids is chosen. "+
+				"A new filter applies after the consumer's acknowledged cursor: acknowledged messages "+
 				"never come back, even ones the old filter skipped, so read those with list_messages. "+
 				"wake chooses what ends a get_new_messages wait: all (default) or addressed (mentions_me, reply_to_me, or "+
 				"any incoming private-chat message; in Saved Messages that is every message). wake_from lists sender ids "+

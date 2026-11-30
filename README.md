@@ -167,7 +167,8 @@ tool to the next:
   File names are sanitised like sender names.
   `send_message disable_link_preview=true` sends a link without a preview.
 - **Dates** are in the machine's local time zone with their UTC offset;
-  `get_me` returns the current local time.
+  `get_me` returns the current local time, and the server's start time
+  and uptime.
 - **Stale tool lists**: a client can keep an older server's tool
   definitions for the rest of a session, even after a reconnect (seen in
   Claude Code). `get_me`'s description names the version it came from and
@@ -250,6 +251,24 @@ chooses its chats with `set_feed_filter` (see Filters below).
 
   Acknowledging a batch moves the cursor past its quiet messages too.
   `telegram-mcp watch` does not follow the wake filter yet.
+- **Health**: `set_feed_filter(consumer="pos")`, with only a name, changes
+  nothing and acknowledges nothing; it answers with the filter, the
+  `cursor`, and:
+  - `pending`: messages waiting for the read filter, over every batch
+    (unlike the `pending` of a wait that ended quiet, which counts only
+    quiet ones);
+  - `pending_waking`: how many of those the wake filter lets end a wait;
+  - `lost`: the `lost` the next batch will report;
+  - `last_read`: when the consumer last called `get_new_messages`, left
+    out if never; a health read does not move it;
+  - `dead_letters`: messages of the account, any chat, that could not be
+    buffered (see No lost updates below).
+
+  A consumer that does not exist yet is not created by it and answers as
+  a new one would read: cursor and `lost` 0, `pending` everything
+  buffered. `get_me` reports the server's `started` time and
+  `uptime_seconds`, so an agent can tell that the server restarted under
+  it and check its consumer this way.
 - **A filter change applies after the acknowledged cursor.** One cursor
   serves all chats and both directions, so messages the old filter skipped
   before it never come back; `list_messages` still has them.
@@ -289,7 +308,8 @@ chooses its chats with `set_feed_filter` (see Filters below).
   and Telegram redelivers what came while the server was off. The handler
   never reports an error to gotd (which would still advance pts): a write is
   retried, then recorded in `feed_dead_letters`, and if even that fails the
-  server stops before that update's pts is saved.
+  server stops before that update's pts is saved. Health's `dead_letters`
+  counts those records.
 - Watching is read-only. Messages in the buffer are written by others:
   agents should not act on them without the user.
 
@@ -387,7 +407,10 @@ max_upload_mb = 50                       # per send_file file
   read: `get_new_messages` refuses, before any message reaches the agent,
   until `set_feed_filter` sets `chat_ids` (`[]` chooses every chat on
   purpose). An agent started for one group does not get every private chat
-  by default. Consumers that existed before this rule keep reading as they
+  by default. Its health answer (`set_feed_filter` with only its name)
+  shows zero for `pending`, `pending_waking`, `lost` and `dead_letters`
+  until then, so the counts cannot tell it about other chats either.
+  Consumers that existed before this rule keep reading as they
   did. `watch` cannot tell and still announces such a consumer's chats, ids
   only; the agent then gets the refusal.
 

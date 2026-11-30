@@ -3,11 +3,22 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/itskamol/telegram-mcp-go/internal/feed"
 )
+
+// An agent learns the health answer from the tool list alone.
+func TestSetFeedFilterDescribesHealth(t *testing.T) {
+	set := toolNames(t, connectFeed(t, Policy{MaxDelete: 20}, newFeed(t)))["set_feed_filter"].Description
+	for _, w := range []string{"only consumer", "pending_waking", "lost", "last_read", "dead_letters", "changes nothing"} {
+		if !strings.Contains(set, w) {
+			t.Errorf("set_feed_filter does not mention %q", w)
+		}
+	}
+}
 
 // A health read of a consumer that does not exist answers with zeros and
 // does not create it: a created consumer would be charged for the
