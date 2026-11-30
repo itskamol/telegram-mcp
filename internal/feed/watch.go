@@ -35,7 +35,17 @@ type Notice struct {
 	Quiet int `json:"quiet"`
 }
 
-// Watcher prints a Notice line whenever the buffer gains messages. It is
+// LossNotice is the line `telegram-mcp watch` prints when messages the
+// consumer would have read expired before it acknowledged them: the next
+// get_new_messages answers at once with gap and the same lost. It comes
+// when a loss appears or grows, ahead of any chat line, and is not
+// repeated on its own until the consumer acknowledges past it.
+type LossNotice struct {
+	Lost int64 `json:"lost"`
+}
+
+// Watcher prints a Notice line whenever the buffer gains messages, and a
+// LossNotice line when the consumer has a new loss. It is
 // a doorbell, not a delivery channel: it never writes to the database and
 // never acknowledges anything, so delivery stays with the consumer's
 // server-side offset.
@@ -58,6 +68,9 @@ type Watcher struct {
 	// get_new_messages. MaxWait caps the hold from the first waking message,
 	// so a chat that never goes quiet still prints. See CheckSettle.
 	Settle, MaxWait time.Duration
+	// WatchAll is the server's watch_all: a consumer that has not chosen
+	// its chats is told nothing, as get_new_messages refuses it.
+	WatchAll bool
 	// Clock times the settle; nil is SystemClock.
 	Clock Clock
 	Out   io.Writer
@@ -105,6 +118,7 @@ type cursor struct {
 	floor     int64 // seq the consumer started from; a stale reset never goes below it
 	committed int64 // consumer's acknowledged seq at the last check
 	since     time.Time
+	lost      int64 // the loss last announced, 0 once acknowledged past
 
 	// A settle in progress: quiet fires once the chats were quiet for
 	// Settle, capped at MaxWait; both are nil when none is. top is the
@@ -217,10 +231,16 @@ func (w *Watcher) announce(ctx context.Context, conn *sql.Conn, c *cursor) error
 	// would wake on. It returns with its rows closed: the lines are written
 	// only after the read transaction ends, or a stuck reader of Out would
 	// keep it open and starve the server's checkpoints.
-	p, err := pendingAfter(ctx, conn, w.Account, w.Consumer, c.hw)
+	p, err := pendingAfter(ctx, conn, w.Account, w.Consumer, c.hw, w.WatchAll)
 	if err != nil {
 		return err
 	}
+	if p.Lost > 0 && p.Lost != c.lost {
+		if err := w.emit(LossNotice{Lost: p.Lost}); err != nil {
+			return err
+		}
+	}
+	c.lost = p.Lost
 	for _, ch := range p.Chats {
 		n := Notice{ChatID: ch.ChatID, FirstID: ch.FirstID, LastID: ch.LastID, Count: ch.Count, Edits: ch.Edits, Quiet: ch.Quiet}
 		if err := w.emit(n); err != nil {
@@ -253,8 +273,9 @@ func (w *Watcher) rewind(ctx context.Context, conn *sql.Conn, c *cursor) error {
 // changed handles a commit by another process. Without a settle it
 // announces at once. With one, the first waking message after the mark
 // starts the settle and the max wait, and any newer message of the read
-// filter restarts the settle; the lines come from settled. The rule is the
-// one get_new_messages settles by (Consumers.settle).
+// filter restarts the settle; the lines come from settled. A new loss
+// prints at once, ending any settle. The rule is the one get_new_messages
+// settles by (Consumers.settle).
 func (w *Watcher) changed(ctx context.Context, conn *sql.Conn, c *cursor) error {
 	if w.Settle <= 0 {
 		return w.announce(ctx, conn, c)
@@ -262,11 +283,17 @@ func (w *Watcher) changed(ctx context.Context, conn *sql.Conn, c *cursor) error 
 	if err := w.rewind(ctx, conn, c); err != nil {
 		return err
 	}
-	p, err := pendingAfter(ctx, conn, w.Account, w.Consumer, c.hw)
+	p, err := pendingAfter(ctx, conn, w.Account, w.Consumer, c.hw, w.WatchAll)
 	if err != nil {
 		return err
 	}
+	if p.Lost == 0 {
+		c.lost = 0
+	}
 	switch {
+	case p.Lost > 0 && p.Lost != c.lost:
+		// A loss ends a settle at once, as in get_new_messages.
+		return w.settled(ctx, conn, c)
 	case !c.settling() && len(p.Chats) > 0:
 		c.quiet, c.capped, c.top = w.Clock.After(w.Settle), w.Clock.After(w.MaxWait), p.Last
 	case c.settling() && p.Last > c.top:
@@ -303,7 +330,7 @@ func (w *Watcher) restale(ctx context.Context, conn *sql.Conn, c *cursor) error 
 	case committed != c.committed:
 		c.committed, c.since = committed, time.Now() // progress: wait again
 	case time.Since(c.since) >= w.Stale:
-		c.hw, c.since = committed, time.Now()
+		c.hw, c.since, c.lost = committed, time.Now(), 0 // the reminder repeats a loss too
 		if c.settling() {
 			// A new burst is settling: its line, now from the offset, will
 			// carry the reminder too, instead of a line in the middle of it.
@@ -329,9 +356,10 @@ type writeError struct{ err error }
 func (e writeError) Error() string { return e.err.Error() }
 
 // emit writes one line in a single Write: on a pipe, writes up to
-// PIPE_BUF (512 bytes on macOS) are atomic, and a Notice is under 110.
-func (w *Watcher) emit(n Notice) error {
-	line, err := json.Marshal(n)
+// PIPE_BUF (512 bytes on macOS) are atomic, and a Notice is under 110
+// bytes, a LossNotice under 30.
+func (w *Watcher) emit(v any) error {
+	line, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}

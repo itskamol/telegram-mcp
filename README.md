@@ -359,6 +359,13 @@ telegram-mcp watch --consumer default
   new. `quiet` is how many of the chat's messages the next read also holds
   that do not wake (always 0 with `wake: "all"`). The agent then calls
   `get_new_messages(consumer, ack_cursor)` to read and acknowledge.
+- **Loss**: when messages the consumer would have read expired before it
+  acknowledged them, `watch` prints `{"lost":3}`, ahead of any chat line,
+  whatever the wake filter: the next `get_new_messages` answers at once
+  with `gap: true` and the same `lost`. The line comes once when a loss
+  appears or grows, and again only with a 5-minute reminder (below); after
+  an ack past the loss, a new loss prints again. A loss ends a settle at
+  once, as it ends a `settle_seconds` wait.
 - A filter change with `set_feed_filter` applies to a running `watch` at
   once; switching to `wake: "all"` announces quiet messages already pending.
 - **Settle**: `--settle 30s` wakes the agent once per burst instead of once
@@ -388,7 +395,8 @@ telegram-mcp watch --consumer default
 - It never writes and never acknowledges; delivery guarantees stay with the
   consumer's server-side offset. Waking messages left unacknowledged for 5
   minutes are announced again in the same format, so an
-  agent that died mid-batch is woken again; quiet messages alone never are.
+  agent that died mid-batch is woken again, a pending loss line with them;
+  quiet messages alone, or a loss alone, never are.
   The 5 minutes count from the printed line, not from a settle, and a
   reminder is not settled again; one that falls due while a new burst
   settles comes with that burst's line.
@@ -477,8 +485,9 @@ max_upload_mb = 50                       # per send_file file
   shows zero for `pending`, `pending_waking`, `lost` and `dead_letters`
   until then, so the counts cannot tell it about other chats either.
   Consumers that existed before this rule keep reading as they
-  did. `watch` cannot tell and still announces such a consumer's chats, ids
-  only; the agent then gets the refusal.
+  did. `telegram-mcp watch` reads `watch_all` from the same `config.toml`
+  and prints nothing for such a consumer, not even a loss, until it
+  chooses its chats.
 
 ## Where files live
 

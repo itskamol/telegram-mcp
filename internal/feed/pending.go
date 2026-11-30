@@ -177,11 +177,15 @@ func (r consumerRow) wakes() (string, []any) {
 }
 
 // pendingAfter reads consumer and what it has pending; see
-// consumerRow.pending.
-func pendingAfter(ctx context.Context, q Querier, account, consumer string, after int64) (Pending, error) {
+// consumerRow.pending. Under watchAll a consumer that has not chosen its
+// chats has nothing pending, loss included, as get_new_messages refuses it.
+func pendingAfter(ctx context.Context, q Querier, account, consumer string, after int64, watchAll bool) (Pending, error) {
 	r, err := readConsumer(ctx, q, account, consumer)
 	if err != nil {
 		return Pending{}, err
+	}
+	if r.mustChoose(watchAll) {
+		return Pending{Offset: r.Offset, Top: after}, nil
 	}
 	return r.pending(ctx, q, account, after)
 }
