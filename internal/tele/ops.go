@@ -58,6 +58,8 @@ type Message struct {
 	// Links lists hyperlinks whose target is hidden behind other text
 	// ([text](url)); plain URLs are already visible in Text.
 	Links []Link `json:"links,omitempty"`
+	// Mentions lists the users the text mentions by @username or by link.
+	Mentions []Mention `json:"mentions,omitempty"`
 	// EditDate is Telegram's raw edit time, for ordering edits; 0 if never edited.
 	EditDate int `json:"-"`
 }
@@ -427,6 +429,7 @@ func (s *Service) messages(ctx context.Context, res tg.MessagesMessagesClass) ([
 				Forward: msg.FwdFrom.FromID != nil || msg.FwdFrom.FromName != "" || msg.FwdFrom.Date != 0,
 				Links:   hiddenLinks(msg.Message, msg.Entities),
 			}
+			x.Mentions = s.mentions(ctx, msg.Message, msg.Entities, m.GetUsers())
 			x.EditDate = msg.EditDate
 			if st, ok := sticker(msg.Media); ok {
 				x.StickerEmoji = sanitize.Name(st.Alt)
