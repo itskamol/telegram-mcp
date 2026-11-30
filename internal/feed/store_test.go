@@ -350,3 +350,72 @@ func TestStoreFillsOutForOldMessages(t *testing.T) {
 		t.Fatalf("out after migration: %v", got)
 	}
 }
+
+func woke(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// Every mutation that changes the buffer wakes waiters by itself, so no
+// caller can forget to; one that changes nothing wakes nobody.
+func TestMutationsWakeWaiters(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+
+	ready := s.Changed()
+	put(t, s, storage.KindChannel, msg(group, 1, 0, "a"))
+	if !woke(ready) {
+		t.Fatal("insert did not wake waiters")
+	}
+	ready = s.Changed()
+	put(t, s, storage.KindChannel, msg(group, 1, 0, "a"))
+	if woke(ready) {
+		t.Fatal("redelivery woke waiters")
+	}
+	put(t, s, storage.KindChannel, msg(group, 1, 5, "b"))
+	if !woke(ready) {
+		t.Fatal("edit did not wake waiters")
+	}
+
+	ready = s.Changed()
+	if _, err := s.DeleteChannel(ctx, group, []int{99}); err != nil {
+		t.Fatal(err)
+	}
+	if woke(ready) {
+		t.Fatal("deleting nothing woke waiters")
+	}
+	if _, err := s.DeleteChannel(ctx, group, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if !woke(ready) {
+		t.Fatal("delete did not wake waiters")
+	}
+
+	put(t, s, storage.KindUser, msg(5, 2, 0, "c"))
+	ready = s.Changed()
+	if _, err := s.DeleteNonChannel(ctx, []int{2}); err != nil {
+		t.Fatal(err)
+	}
+	if !woke(ready) {
+		t.Fatal("non-channel delete did not wake waiters")
+	}
+
+	put(t, s, storage.KindUser, msg(5, 3, 0, "d"))
+	ready = s.Changed()
+	if n, err := s.Prune(ctx, time.Now().Add(-time.Hour)); err != nil || n != 0 {
+		t.Fatal(n, err)
+	}
+	if woke(ready) {
+		t.Fatal("pruning nothing woke waiters")
+	}
+	if n, err := s.Prune(ctx, time.Now().Add(time.Hour)); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	if !woke(ready) {
+		t.Fatal("prune did not wake waiters")
+	}
+}

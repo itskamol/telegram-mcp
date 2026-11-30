@@ -274,7 +274,7 @@ func runServe(ctx context.Context, args []string) error {
 			}
 			var feedTool *mcpserver.Feed
 			if fw != nil {
-				feedTool = &mcpserver.Feed{Store: fw.store, Notify: fw.handler.Notify, Scope: scope}
+				feedTool = &mcpserver.Feed{Store: fw.store, Consumers: feed.NewConsumers(fw.store, scope, feed.SystemClock)}
 			}
 			// One download registry for both servers, on the client's context:
 			// a read-only and a full session must not fetch one file twice.
@@ -343,7 +343,7 @@ func newFeedWiring(ctx context.Context, e *env, scope feed.Scope, log *slog.Logg
 	if err != nil {
 		return nil, err
 	}
-	h := feed.NewHandler(store, feed.NewNotifier(), scope, log)
+	h := feed.NewHandler(store, scope, log)
 	d := tg.NewUpdateDispatcher()
 	h.Register(d)
 	gaps := updates.New(updates.Config{Handler: d, Storage: state, AccessHasher: state, UserAccessHasher: state})
