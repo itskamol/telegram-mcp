@@ -110,8 +110,8 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 		"List a chat's messages, newest first. When has_more is true, call again with offset_id = next_offset_id for older ones. "+
 			"In forums each message carries its topic_id; pass topic_id to list one topic (1 is General). "+
 			"media names the attachment kind; link_preview is only the preview of a link in the text, and stickers carry sticker_emoji. "+
-			"A document, voice note, audio or video also carries file (name, mime_type, size, duration_seconds), on every message tool; "+
-			"photos and text have none."+
+			"Any file attachment (document, voice, audio, video, GIF, sticker) also carries file (name, mime_type, size, "+
+			"duration_seconds), on every message tool; photos and text have none."+
 			untrusted, s.listMessages)
 	add(srv, "get_message", "Get Message", readTelegram,
 		"Get one message of a chat by id, e.g. a reply_to target or an id from telegram-mcp watch. "+
@@ -136,6 +136,7 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 	if fd != nil {
 		add(srv, "get_new_messages", "Get New Messages", readTelegram,
 			"Return new and edited messages of the watched chats (watch_chat_ids or watch_all in config.toml), oldest first. "+
+				"Messages have the same fields as list_messages, including file for attachments. "+
 				"The server keeps each consumer's position across sessions; a new consumer starts with everything still "+
 				"buffered (up to feed_retention_days old), so check dates. "+
 				"Once you have handled a batch, pass its cursor as ack_cursor: that acknowledges everything up to it, and "+
