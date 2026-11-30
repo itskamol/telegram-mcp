@@ -582,6 +582,37 @@ func (s *Store) fetch(ctx context.Context, consumer string, ack int64, limit int
 	return b, s.saveOffsets(ctx, tx, consumer, committed, max(delivered, b.Cursor), lost)
 }
 
+// probe is what a settling wait needs to know of a consumer's pending
+// messages, read without delivering them.
+type probe struct {
+	top    int64 // highest pending seq of its read filter, 0 if none
+	waking bool  // a pending message wakes it
+	gap    bool  // it has an unacknowledged loss
+}
+
+// probe reads, after acknowledging up to ack in the reading only (fetch
+// saves it), what is pending for consumer. Like fetch it refuses an ack
+// ahead of the delivered cursor.
+func (s *Store) probe(ctx context.Context, consumer string, ack int64) (probe, error) {
+	var committed, delivered, lost, lostThrough int64
+	row := newFilterRow()
+	err := s.db.SQL.QueryRowContext(ctx, `SELECT committed, delivered, lost, lost_through, `+filterColumns+` FROM feed_consumers WHERE account = ? AND name = ?`,
+		s.account, consumer).Scan(append([]any{&committed, &delivered, &lost, &lostThrough}, row.dest()...)...)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return probe{}, err
+	}
+	if ack > delivered {
+		return probe{}, ErrAckAhead
+	}
+	committed = max(committed, ack)
+	p := probe{gap: lost > 0 && committed < lostThrough}
+	err = s.db.SQL.QueryRowContext(ctx, `
+		SELECT COALESCE(MAX(seq), 0), COALESCE(MAX(`+wakes+`), 0) FROM feed_messages
+		WHERE account = ? AND seq > ? AND `+inChats+` AND `+inDirection,
+		row.wake, row.wakeFrom, s.account, committed, row.chats, row.chats, row.direction, row.direction).Scan(&p.top, &p.waking)
+	return p, err
+}
+
 // saveOffsets stores a consumer's offsets and loss, and commits tx.
 func (s *Store) saveOffsets(ctx context.Context, tx *sql.Tx, consumer string, committed, delivered, lost int64) error {
 	if _, err := tx.ExecContext(ctx, `
