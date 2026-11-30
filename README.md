@@ -251,6 +251,22 @@ chooses its chats with `set_feed_filter` (see Filters below).
 
   Acknowledging a batch moves the cursor past its quiet messages too.
   `telegram-mcp watch` does not follow the wake filter yet.
+- **Settle**: people often write three to five short messages in a row.
+  With `settle_seconds` as well as `wait_seconds`, the call does not return
+  at the first waking message: it keeps collecting until no new message of
+  the consumer's chats (its read filter), waking or quiet, has arrived for
+  `settle_seconds`, then returns the whole burst as one batch, e.g.
+  `get_new_messages(consumer="pos", wait_seconds=45, settle_seconds=5)`.
+  - the settle starts at the first waking message, at once if one is
+    already pending, and every later message restarts it;
+  - the call still returns by the end of `wait_seconds`, so a chat that
+    never goes quiet cannot hold the batch back; `settle_seconds` is capped
+    by the wait, which stays capped at 45;
+  - with no waking message the wait ends with `pending`, as above;
+  - `settle_seconds` without `wait_seconds` is refused with an error, since
+    there is no wait to settle within;
+  - the ack is saved when the batch is returned, so a cancelled settling
+    call acknowledges nothing.
 - **Health**: `set_feed_filter(consumer="pos")`, with only a name, changes
   nothing and acknowledges nothing; it answers with the filter, the
   `cursor`, and:

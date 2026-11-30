@@ -2,6 +2,7 @@ package feed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -58,6 +59,10 @@ type Request struct {
 	// Wait is how long to wait for a message when none is pending,
 	// capped at MaxWait; 0 answers at once.
 	Wait time.Duration
+	// Settle, with a Wait, keeps a wait collecting after the first waking
+	// message until the consumer's read filter has let no new message
+	// through for this long; capped at Wait. Without a Wait it is refused.
+	Settle time.Duration
 }
 
 // Next acknowledges up to r.Ack, then returns the consumer's next batch,
@@ -67,7 +72,14 @@ type Request struct {
 // quiet ones included. A wait that ends without either returns no
 // messages, the count of quiet ones as Pending, and the cursor where it
 // was. A cancelled wait returns the context's error.
+//
+// With r.Settle the wait does not end at the first waking message: each
+// later message of the read filter, waking or quiet, restarts the settle,
+// and the batch comes once the settle runs out or the wait ends.
 func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch, error) {
+	if r.Settle > 0 && r.Wait <= 0 {
+		return Batch{}, ErrSettleWithoutWait
+	}
 	if err := c.mayRead(ctx, consumer); err != nil {
 		return Batch{}, err
 	}
@@ -76,6 +88,9 @@ func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch
 		limit = min(r.Limit, MaxLimit)
 	}
 	wait := min(max(r.Wait, 0), MaxWait)
+	if r.Settle > 0 {
+		return c.settle(ctx, consumer, r.Ack, limit, wait, min(r.Settle, wait))
+	}
 
 	var timeout <-chan time.Time
 	for {
@@ -95,6 +110,41 @@ func (c *Consumers) Next(ctx context.Context, consumer string, r Request) (Batch
 			// Read once more: a quiet message stored during the wait counts
 			// in pending, and one that wakes is returned.
 			return c.store.fetch(ctx, consumer, r.Ack, limit, true)
+		case <-ctx.Done():
+			return Batch{}, ctx.Err()
+		}
+	}
+}
+
+// ErrSettleWithoutWait refuses a settle with no wait to settle within.
+var ErrSettleWithoutWait = errors.New("settle_seconds needs wait_seconds: a settle only extends a wait, so pass both")
+
+// settle is Next's wait with a settle. It watches the pending messages
+// without delivering them, and fetches the batch once, at the end. The
+// ack is saved by that fetch, so a cancelled settle saves none.
+func (c *Consumers) settle(ctx context.Context, consumer string, ack int64, limit int, wait, settle time.Duration) (Batch, error) {
+	timeout := c.clock.After(wait)
+	var quiet <-chan time.Time
+	var top int64 // the newest message the settle has seen
+	for {
+		// Take the signal before reading, as in Next.
+		changed := c.store.Changed()
+		p, err := c.store.probe(ctx, consumer, ack)
+		if err != nil {
+			return Batch{}, err
+		}
+		if p.gap {
+			return c.store.fetch(ctx, consumer, ack, limit, true)
+		}
+		if p.waking && p.top > top {
+			quiet, top = c.clock.After(settle), p.top
+		}
+		select {
+		case <-changed:
+		case <-quiet:
+			return c.store.fetch(ctx, consumer, ack, limit, true)
+		case <-timeout:
+			return c.store.fetch(ctx, consumer, ack, limit, true)
 		case <-ctx.Done():
 			return Batch{}, ctx.Err()
 		}
