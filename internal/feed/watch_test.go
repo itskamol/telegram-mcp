@@ -462,3 +462,44 @@ func TestWatchCountsEdits(t *testing.T) {
 		t.Fatalf("notices %+v, want a new message, then one edit", got)
 	}
 }
+
+// addRecord stores a group message with its who-it-is-for fields.
+func addRecord(t *testing.T, s *Store, r Record) {
+	t.Helper()
+	if _, err := s.UpsertRecord(context.Background(), storage.KindChannel, 0, r, int(time.Now().Unix())); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func setWake(t *testing.T, s *Store, consumer, wake string) {
+	t.Helper()
+	if _, _, err := s.ChangeFilter(context.Background(), consumer, FilterChange{Wake: wake}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// chatter is a group message between other people: it wakes no addressed
+// consumer.
+func chatter(id int) Record { return Record{Message: tele.Message{ChatID: watched, ID: id, FromID: 11}} }
+
+// mention is a group message that mentions this account.
+func mention(id int) Record {
+	return Record{Message: tele.Message{ChatID: watched, ID: id, FromID: 12}, MentionsMe: true}
+}
+
+// A conversation between other people does not wake an addressed consumer.
+func TestWatchAddressedIgnoresOtherPeoplesConversation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "w.db")
+	db, s := writer(t, path)
+	defer db.Close()
+	setWake(t, s, "pos", WakeAddressed)
+
+	r := startWatch(t, path, "pos", time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	addRecord(t, s, chatter(1))
+	addRecord(t, s, chatter(2))
+	time.Sleep(200 * time.Millisecond)
+	if got := r.out.notices(t); len(got) != 0 {
+		t.Fatalf("notices %+v, want none for other people's conversation", got)
+	}
+}
