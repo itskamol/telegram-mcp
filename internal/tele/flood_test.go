@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/pool"
+	"github.com/gotd/td/rpc"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
 )
@@ -105,5 +107,63 @@ func TestFloodLimitBoundary(t *testing.T) {
 	other := errors.New("other")
 	if err := (floodLimit{errInvoker{other}}).Invoke(context.Background(), &tg.UploadGetFileRequest{}, &tg.UploadFileBox{}); err != other {
 		t.Errorf("non-flood error: %v, want it unchanged", err)
+	}
+}
+
+// seqInvoker fails the first calls with errs, in order, then succeeds.
+type seqInvoker struct {
+	errs  []error
+	calls int
+}
+
+func (s *seqInvoker) Invoke(context.Context, bin.Encoder, bin.Decoder) error {
+	s.calls++
+	if s.calls <= len(s.errs) {
+		return s.errs[s.calls-1]
+	}
+	return nil
+}
+
+// A part whose connection was lost is asked again; any other error, or a
+// cancellation the caller made, is not.
+func TestFloodLimitRetriesLostConnection(t *testing.T) {
+	old := connRetryDelay
+	connRetryDelay = time.Millisecond
+	t.Cleanup(func() { connRetryDelay = old })
+
+	// The two errors seen live on a 1.9 GB download, as gotd wraps them.
+	noAck := fmt.Errorf("rpcDoRequest: retryUntilAck: %w", &rpc.RetryLimitReachedErr{Retries: 5})
+	closed := fmt.Errorf("rpcDoRequest: engine forcibly closed: %w", context.Canceled)
+	other := errors.New("other")
+
+	for _, c := range []struct {
+		name      string
+		errs      []error
+		wantCalls int
+		wantErr   error
+	}{
+		{"no ack", []error{noAck}, 2, nil},
+		{"engine closed", []error{closed}, 2, nil},
+		{"engine closed cause", []error{rpc.ErrEngineClosed}, 2, nil},
+		{"conn dead", []error{pool.ErrConnDead}, 2, nil},
+		{"several in a row", []error{noAck, closed, noAck}, 4, nil},
+		{"gives up", []error{noAck, noAck, noAck, noAck, noAck, noAck, noAck}, maxConnRetries + 1, noAck},
+		{"other error", []error{other}, 1, other},
+	} {
+		inv := &seqInvoker{errs: c.errs}
+		err := floodLimit{inv}.Invoke(context.Background(), &tg.UploadGetFileRequest{}, &tg.UploadFileBox{})
+		if err != c.wantErr {
+			t.Errorf("%s: err = %v, want %v", c.name, err, c.wantErr)
+		}
+		if inv.calls != c.wantCalls {
+			t.Errorf("%s: %d calls, want %d", c.name, inv.calls, c.wantCalls)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	inv := &seqInvoker{errs: []error{closed}}
+	if err := (floodLimit{inv}).Invoke(ctx, &tg.UploadGetFileRequest{}, &tg.UploadFileBox{}); err != closed || inv.calls != 1 {
+		t.Errorf("cancelled by the caller: err = %v after %d calls, want it at once", err, inv.calls)
 	}
 }

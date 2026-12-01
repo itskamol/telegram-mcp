@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/gotd/td/bin"
+	"github.com/gotd/td/pool"
+	"github.com/gotd/td/rpc"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/tg"
@@ -289,14 +291,53 @@ func (e *FloodError) Error() string { return fmt.Sprintf("flood wait of %d secon
 // which sleeps and retries them, and turns longer ones into a FloodError.
 // It wraps both the pools, which bypass the client's middleware, and the
 // home connection, whose waiter returns long waits as the original error.
+//
+// It also retries a part whose connection was lost (connLost): gotd gives
+// those up, since a request the server acknowledged may have run, but
+// upload.getFile only reads and upload.saveFilePart/saveBigFilePart store
+// the same part again, so asking again is safe. Without this, one broken
+// connection out of the pool fails a transfer of gigabytes.
 type floodLimit struct{ next tg.Invoker }
+
+// maxConnRetries is how many times one part is asked again after its
+// connection was lost; connRetryDelay is the wait before the first retry,
+// doubled for each next one.
+const maxConnRetries = 5
+
+var connRetryDelay = time.Second
 
 func (f floodLimit) Invoke(ctx context.Context, in bin.Encoder, out bin.Decoder) error {
 	err := f.next.Invoke(ctx, in, out)
+	delay := connRetryDelay
+	for range maxConnRetries {
+		if !connLost(ctx, err) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+		delay *= 2
+		err = f.next.Invoke(ctx, in, out)
+	}
 	if d, ok := tgerr.AsFloodWait(err); ok && d > maxFloodSleep {
 		return &FloodError{Seconds: int(d / time.Second)}
 	}
 	return err
+}
+
+// connLost reports whether err means the connection broke under the
+// request, not that the request failed: no acknowledgement after gotd's
+// resends, or the connection closed while the answer was awaited (seen as
+// a cancellation the caller did not make).
+func connLost(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	var limit *rpc.RetryLimitReachedErr
+	return errors.As(err, &limit) || errors.Is(err, rpc.ErrEngineClosed) ||
+		errors.Is(err, pool.ErrConnDead) || errors.Is(err, context.Canceled)
 }
 
 // ErrFileChanged means the message's file is no longer the one whose
