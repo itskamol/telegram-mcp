@@ -37,6 +37,8 @@ fi
 ref=${RELEASE_REF:-origin/main}
 tap_repo=itskamol/homebrew-tap
 cask=Casks/telegram-mcp.rb
+# gh pages its output in a terminal, which stops the script at (END).
+export GH_PAGER=cat
 
 need() { command -v "$1" >/dev/null || { echo "$1 is not installed. $2" >&2; exit 1; }; }
 need gh "Install the GitHub CLI and run gh auth login."
