@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/itskamol/telegram-mcp-go/internal/dlclient"
 	"github.com/itskamol/telegram-mcp-go/internal/feed"
 	"github.com/itskamol/telegram-mcp-go/internal/storage"
 	"github.com/itskamol/telegram-mcp-go/internal/tele"
@@ -254,5 +256,35 @@ func TestGetNewMessagesReportsTheLostCount(t *testing.T) {
 	r = result(t, getNew(ctx, t, cs, map[string]any{"consumer": "c", "ack_cursor": r.batch.Cursor}))
 	if r.err != nil || r.batch.Gap || r.batch.Lost != 0 {
 		t.Fatalf("after the ack: %+v", r)
+	}
+}
+
+// dlclient.Ack, which `telegram-mcp ack` runs, acknowledges through the
+// real tool: the messages stay gone, and a cursor never delivered is refused.
+func TestAckThroughDlclient(t *testing.T) {
+	fd := waitFeed(t, newFakeClock())
+	cs := connectFeed(t, Policy{MaxDelete: 20}, fd)
+	ctx := context.Background()
+	storeMsg(t, fd, 1)
+	storeMsg(t, fd, 2)
+	r := result(t, getNew(ctx, t, cs, map[string]any{"consumer": "c"}))
+	if r.err != nil || len(r.batch.Messages) != 2 {
+		t.Fatalf("first read: %+v", r)
+	}
+	if err := dlclient.Ack(ctx, cs, "c", r.batch.Cursor); err != nil {
+		t.Fatal(err)
+	}
+	if r = result(t, getNew(ctx, t, cs, map[string]any{"consumer": "c"})); r.err != nil || len(r.batch.Messages) != 0 {
+		t.Fatalf("after the ack: %+v, want nothing", r)
+	}
+	// Below the stored ack is a no-op, not an error.
+	if err := dlclient.Ack(ctx, cs, "c", 1); err != nil {
+		t.Fatalf("lower cursor: %v", err)
+	}
+	if err := dlclient.Ack(ctx, cs, "c", r.batch.Cursor+100); err == nil || !strings.Contains(err.Error(), "never delivered") {
+		t.Fatalf("cursor ahead: %v, want a refusal", err)
+	}
+	if err := dlclient.Ack(ctx, cs, "nobody", 5); err == nil {
+		t.Fatal("unknown consumer acked")
 	}
 }

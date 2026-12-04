@@ -165,3 +165,36 @@ func Send(ctx context.Context, cs *mcp.ClientSession, args map[string]any, progr
 		}
 	}
 }
+
+// ErrNoFeed means the server has no get_new_messages tool: no chat is
+// watched (watch_chat_ids or watch_all in config.toml).
+var ErrNoFeed = errors.New("get_new_messages is not available: the server watches no chat (set watch_chat_ids or watch_all in config.toml)")
+
+// Ack acknowledges, for consumer, every message up to and including cursor,
+// by calling get_new_messages with consumer and ack_cursor and nothing
+// else, as an agent's ack-only call does. The server refuses a cursor it
+// never delivered to the consumer; a cursor below the stored ack changes
+// nothing, as in the tool. The call asks for one message at most and
+// discards it: unacknowledged, it comes again with the consumer's next
+// read, but it counts as delivered. A server without get_new_messages
+// returns ErrNoFeed.
+func Ack(ctx context.Context, cs *mcp.ClientSession, consumer string, cursor int64) error {
+	tools, err := cs.ListTools(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(tools.Tools, func(t *mcp.Tool) bool { return t.Name == "get_new_messages" }) {
+		return ErrNoFeed
+	}
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_new_messages",
+		Arguments: map[string]any{"consumer": consumer, "ack_cursor": cursor, "limit": 1},
+	})
+	if err != nil {
+		return err
+	}
+	if res.IsError {
+		return errors.New(text(res))
+	}
+	return nil
+}
