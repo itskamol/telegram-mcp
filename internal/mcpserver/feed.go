@@ -28,6 +28,12 @@ type newMessagesIn struct {
 	SettleSeconds int    `json:"settle_seconds,omitempty" jsonschema:"with wait_seconds only: after the first waking message, keep collecting until no new message has arrived for this many seconds, so a burst comes as one batch; capped by wait_seconds. Refused without wait_seconds"`
 }
 
+// CheckConsumer checks a consumer name as get_new_messages does.
+func CheckConsumer(name string) error {
+	_, err := consumerName(name)
+	return err
+}
+
 // consumerName applies the default name and checks it.
 func consumerName(name string) (string, error) {
 	if name == "" {

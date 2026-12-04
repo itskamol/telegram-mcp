@@ -69,6 +69,10 @@ Usage:
                     [--reply-to id] [--topic-id id] [--idempotency-key k] [--account name]
                      send a file through the running server; waits until it is sent,
                      prints the message id (exit 1 on failure)
+  telegram-mcp ack --consumer <name> --cursor <n> [--account name]
+                     acknowledge a get_new_messages consumer up to cursor n through the
+                     running server, like get_new_messages {consumer, ack_cursor}; prints
+                     one line (exit 1 on failure)
   telegram-mcp update [--check] [--version v0.9.2]   replace this binary with a release
   telegram-mcp version
 
@@ -81,8 +85,8 @@ counts the chat's pending messages that do not wake. When messages the
 consumer would have read expired unacknowledged, it prints {"lost":3} once,
 ending any settle; get_new_messages then reports gap and the same lost.
 Under watch_all a consumer that has not chosen its chats gets no lines.
-watch never acknowledges anything: read and ack with
-get_new_messages for the same consumer. Waking messages left unacknowledged for
+watch never acknowledges anything: read with get_new_messages for the same
+consumer and ack with get_new_messages or telegram-mcp ack. Waking messages left unacknowledged for
 5 minutes are announced again. With --settle 30s, a burst prints once its
 chats have been quiet for 30s, and by --max-wait at the latest. It runs until stopped (Ctrl-C, SIGTERM or
 SIGALRM) or until its output is closed.
@@ -121,6 +125,8 @@ func main() {
 		err = runDownload(ctx, args)
 	case "send":
 		err = runSend(ctx, args)
+	case "ack":
+		err = runAck(ctx, args)
 	case "version", "--version", "-v":
 		fmt.Println(version)
 	case "help", "--help", "-h":
@@ -865,5 +871,58 @@ func runSend(ctx context.Context, args []string) error {
 		return err
 	}
 	fmt.Println(id)
+	return nil
+}
+
+// ackOptions are the flags of `telegram-mcp ack`.
+type ackOptions struct {
+	account, consumer string
+	cursor            int64
+}
+
+const ackUsage = "usage: telegram-mcp ack --consumer <name> --cursor <n> [--account name]"
+
+// parseAckFlags parses and checks ack's flags.
+func parseAckFlags(args []string) (ackOptions, error) {
+	o := ackOptions{}
+	fs := flag.NewFlagSet("ack", flag.ContinueOnError)
+	fs.StringVar(&o.account, "account", config.DefaultAccount, "account label")
+	fs.StringVar(&o.consumer, "consumer", "", "get_new_messages consumer to acknowledge (required)")
+	fs.Int64Var(&o.cursor, "cursor", 0, "cursor of the get_new_messages answer that was handled (required)")
+	if err := fs.Parse(args); err != nil {
+		return o, err
+	}
+	if o.consumer == "" || o.cursor <= 0 {
+		return o, errors.New(ackUsage)
+	}
+	if err := mcpserver.CheckConsumer(o.consumer); err != nil {
+		return o, err
+	}
+	return o, config.ValidateAccount(o.account)
+}
+
+// runAck acknowledges a consumer through the running server, like the
+// ack_cursor of get_new_messages, so a script needs no tool call for it.
+// The server owns the database, so this opens none. It uses the
+// read-only socket: get_new_messages is on it, and an ack changes only
+// the consumer's own offset, never Telegram.
+func runAck(ctx context.Context, args []string) error {
+	o, err := parseAckFlags(args)
+	if err != nil {
+		return err
+	}
+	paths, err := config.ResolvePaths()
+	if err != nil {
+		return err
+	}
+	cs, err := hub.Connect(ctx, hub.SocketPath(paths.DataDir, o.account, version, true), 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer cs.Close()
+	if err := dlclient.Ack(ctx, cs, o.consumer, o.cursor); err != nil {
+		return err
+	}
+	fmt.Printf("acked consumer=%s cursor=%d\n", o.consumer, o.cursor)
 	return nil
 }

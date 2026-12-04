@@ -430,6 +430,16 @@ telegram-mcp watch --consumer default
   One `get_new_messages` per burst reads and acknowledges at once; it needs
   no `wait_seconds` or `settle_seconds` of its own, as `watch` already
   waited for the burst to end.
+- **Acknowledging from a shell**: `telegram-mcp ack --consumer pos --cursor 1234
+  [--account name]` acknowledges up to that cursor through the running
+  server, exactly as `get_new_messages(consumer, ack_cursor)` does, and prints
+  `acked consumer=pos cursor=1234`; the exit status is 1 with a message when
+  no server runs, a different version serves the profile, the server watches
+  no chat, or it refuses the cursor (one never delivered to the consumer). A
+  cursor below the stored ack is accepted and changes nothing. It needs no
+  tool call, so a script can ack after handling a batch. Like the tool call,
+  it counts the next waiting message (at most one) as delivered; the consumer's
+  next read returns it again.
 - It never writes and never acknowledges; delivery guarantees stay with the
   consumer's server-side offset. Waking messages left unacknowledged for 5
   minutes are announced again in the same format, so an
