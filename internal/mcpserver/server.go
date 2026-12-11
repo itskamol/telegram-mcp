@@ -25,6 +25,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/itskamol/telegram-mcp-go/internal/audit"
+	"github.com/itskamol/telegram-mcp-go/internal/sanitize"
 	"github.com/itskamol/telegram-mcp-go/internal/storage"
 	"github.com/itskamol/telegram-mcp-go/internal/tele"
 )
@@ -106,7 +107,8 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 			"Tell the user; a new session loads the current list, a reconnect may not.", s.getMe)
 	add(srv, "list_chats", "List Chats", readTelegram,
 		"List chats (private, groups, channels), most recent first, with ids, unread counts and is_contact "+
-			"(true for users in your contacts, false for everyone and everything else). "+
+			"(true for users in your contacts, false for everyone and everything else), and draft: the start of the "+
+			"unsent text in the chat's input field, if any (save_draft writes it). "+
 			"Pass query to find a chat by title or @username. Use a chat's id as chat in other tools."+untrusted, s.listChats)
 	add(srv, "resolve_username", "Resolve Username", readTelegram,
 		"Look up a public @username (user, group or channel) and return its chat id, kind and title."+untrusted, s.resolveUsername)
@@ -217,6 +219,17 @@ func New(svc *tele.Service, policy Policy, auditLog *audit.Log, version string, 
 	add(srv, "edit_message", "Edit Message", writeChange,
 		"Replace the text of a message this account sent. parse_mode as in send_message. "+
 			"Editing to the text the message already has succeeds with unchanged=true, so a retry is safe.", s.editMessage)
+	add(srv, "save_draft", "Save Draft", writeChange,
+		"Put text into a chat's input field as a draft instead of sending it: the user sees it on every device as "+
+			"\"Draft: …\" and decides whether to send, change or discard it. Nothing is sent. mode chooses what happens "+
+			"to a draft already there: if_empty (default) saves only when the field is empty and otherwise fails with "+
+			"the existing text, so the user's own typing is never lost; replace overwrites it; append adds the text on "+
+			"a new line after it, keeping its formatting and reply; clear empties the field (text not needed). Ask the "+
+			"user before replace or clear on a draft you did not write. A draft with an attachment is never replaced or "+
+			"appended to. if_empty when the draft already is this text, append when the draft already ends with it as "+
+			"its own line, and clear on an empty field succeed with unchanged=true, so a retry is safe; replace always "+
+			"saves. Every answer carries previous_draft, the text that was there. "+
+			"parse_mode as in send_message; reply_to and topic_id as in send_message. list_chats shows each chat's draft."+untrusted, s.saveDraft)
 	add(srv, "delete_messages", "Delete Messages", writeChange,
 		"Delete messages from a chat; this cannot be undone. revoke=true deletes them for everyone, "+
 			"otherwise only for this account; in channels deletion is always for everyone.", s.deleteMessages)
@@ -690,6 +703,125 @@ func (s *Server) editMessage(ctx context.Context, _ *mcp.CallToolRequest, in edi
 		return nil, editOut{}, err
 	}
 	return nil, editOut{OK: true, Unchanged: unchanged}, nil
+}
+
+// Draft modes of save_draft.
+const (
+	draftIfEmpty = "if_empty"
+	draftReplace = "replace"
+	draftAppend  = "append"
+	draftClear   = "clear"
+)
+
+type saveDraftIn struct {
+	Chat               ChatRef `json:"chat" jsonschema:"chat id from list_chats (number or string), @username, or me"`
+	Text               string  `json:"text,omitempty" jsonschema:"draft text, up to 4096 characters after formatting (with append: together with the existing draft); not used by mode clear"`
+	Mode               string  `json:"mode,omitempty" jsonschema:"if_empty (default), replace, append or clear: what to do with a draft already in the chat"`
+	ParseMode          string  `json:"parse_mode,omitempty" jsonschema:"plain (default), markdown or html"`
+	ReplyTo            int     `json:"reply_to,omitempty" jsonschema:"id of a message in this chat the draft replies to; with append, omitted keeps the existing draft's reply"`
+	TopicID            int     `json:"topic_id,omitempty" jsonschema:"forum topic id from list_topics: the draft goes into that topic's input field"`
+	DisableLinkPreview bool    `json:"disable_link_preview,omitempty" jsonschema:"no preview below a link in the draft; default false"`
+}
+
+type draftOut struct {
+	ChatID int64 `json:"chat_id"`
+	// Unchanged is set when the draft already was what this call asked
+	// for, so nothing was saved: what a retry after a timeout sees.
+	Unchanged bool `json:"unchanged" jsonschema:"the draft already was what this call asked for, so nothing changed"`
+	// Draft is the text now in the input field; "" after clear.
+	Draft string `json:"draft" jsonschema:"the text now in the chat's input field"`
+	// PreviousDraft is what was there before; "" for an empty field.
+	PreviousDraft string `json:"previous_draft" jsonschema:"the draft that was there before this call; empty if there was none"`
+}
+
+func (s *Server) saveDraft(ctx context.Context, _ *mcp.CallToolRequest, in saveDraftIn) (*mcp.CallToolResult, draftOut, error) {
+	mode := in.Mode
+	if mode == "" {
+		mode = draftIfEmpty
+	}
+	var f tele.Formatted
+	switch mode {
+	case draftClear:
+		if in.Text != "" {
+			return nil, draftOut{}, errors.New("mode clear takes no text")
+		}
+	case draftIfEmpty, draftReplace, draftAppend:
+		var err error
+		if f, err = s.format(ctx, in.Text, in.ParseMode, maxTextLen); err != nil {
+			return nil, draftOut{}, err
+		}
+	default:
+		return nil, draftOut{}, fmt.Errorf("mode must be %q, %q, %q or %q", draftIfEmpty, draftReplace, draftAppend, draftClear)
+	}
+	r, err := s.chat(ctx, in.Chat)
+	if err != nil {
+		return nil, draftOut{}, err
+	}
+	old, err := s.svc.GetDraft(ctx, r, in.TopicID)
+	if err != nil {
+		return nil, draftOut{}, err
+	}
+	out := draftOut{ChatID: r.Marked, PreviousDraft: sanitize.Text(old.Shown())}
+
+	next, unchanged, err := nextDraft(mode, old, f, in)
+	if err != nil {
+		return nil, draftOut{}, err
+	}
+	out.Unchanged = unchanged
+	out.Draft = out.PreviousDraft
+	if unchanged {
+		return nil, out, nil
+	}
+	err = s.svc.SaveDraft(ctx, r, next, in.TopicID)
+	if err := s.record(audit.Entry{Tool: "save_draft", ChatID: r.Marked, IDs: nonZero(next.ReplyTo)}, err); err != nil {
+		return nil, draftOut{}, err
+	}
+	out.Draft = sanitize.Text(next.Text)
+	return nil, out, nil
+}
+
+// nextDraft decides what save_draft writes over old: the new draft, or
+// unchanged when old already is the result, or an error when the mode
+// refuses to touch old.
+func nextDraft(mode string, old tele.Draft, f tele.Formatted, in saveDraftIn) (next tele.Draft, unchanged bool, err error) {
+	if mode == draftClear {
+		return tele.Draft{}, old.Empty(), nil
+	}
+	if old.HasMedia {
+		return tele.Draft{}, false, errors.New("the chat's draft has an attachment, which save_draft cannot keep; " +
+			"ask the user to send or clear it, or use mode clear if they agree")
+	}
+	next = tele.Draft{Text: f.Text, Entities: f.Entities, ReplyTo: in.ReplyTo, NoPreview: in.DisableLinkPreview}
+	switch mode {
+	case draftIfEmpty:
+		if old.Text == f.Text {
+			return next, true, nil
+		}
+		if !old.Empty() {
+			return tele.Draft{}, false, fmt.Errorf("the chat already has a draft (%d characters), shown here between the markers; "+
+				"it may be the user's own unsent typing, so ask them before passing mode replace or append:\n<<<\n%s\n>>>",
+				utf8.RuneCountInString(old.Text), sanitize.Text(old.Text))
+		}
+	case draftReplace:
+		// Always saved: the same text may come with other formatting or
+		// another reply, and saving twice is harmless.
+	case draftAppend:
+		// Only the text as a whole or as its own last line counts as
+		// already appended: "Salom, rahmat" does not already end in "rahmat".
+		if old.Text == f.Text || strings.HasSuffix(old.Text, "\n"+f.Text) {
+			return next, true, nil
+		}
+		joined := tele.AppendText(tele.Formatted{Text: old.Text, Entities: old.Entities}, f)
+		if n := utf8.RuneCountInString(joined.Text); n > maxTextLen {
+			return tele.Draft{}, false, fmt.Errorf("draft would be %d characters with the existing one; Telegram allows %d, so nothing was saved", n, maxTextLen)
+		}
+		next.Text, next.Entities = joined.Text, joined.Entities
+		if next.ReplyTo == 0 {
+			next.ReplyTo, next.Reply = old.ReplyTo, old.Reply
+		}
+		next.NoPreview = next.NoPreview || old.NoPreview
+	}
+	return next, false, nil
 }
 
 type deleteMessagesIn struct {

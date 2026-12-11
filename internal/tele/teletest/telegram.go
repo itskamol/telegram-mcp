@@ -34,14 +34,16 @@ type Telegram struct {
 	requests []bin.Encoder
 	fail     map[uint32]error
 	stall    map[uint32]bool
-	parts    map[int64]map[int][]byte // uploaded file id -> part -> bytes
-	byRandom map[int64]*tg.Message    // sendMedia random id -> the message it posted
+	parts    map[int64]map[int][]byte    // uploaded file id -> part -> bytes
+	byRandom map[int64]*tg.Message       // sendMedia random id -> the message it posted
+	drafts   map[string]*tg.DraftMessage // draftKey -> the chat's or topic's draft
 }
 
 // New returns a fake account logged in as self.
 func New(self *tg.User) *Telegram {
 	return &Telegram{self: self, users: []*tg.User{self}, fail: map[uint32]error{}, stall: map[uint32]bool{},
-		parts: map[int64]map[int][]byte{}, byRandom: map[int64]*tg.Message{}}
+		parts: map[int64]map[int][]byte{}, byRandom: map[int64]*tg.Message{},
+		drafts: map[string]*tg.DraftMessage{}}
 }
 
 // Self is the logged-in user.
@@ -224,9 +226,75 @@ func (f *Telegram) answer(in bin.Encoder) (bin.Encoder, error) {
 		m := f.post(p, &tg.Message{Message: req.Message, Entities: req.Entities, Media: media, ReplyTo: replyHeader(req.ReplyTo)})
 		f.byRandom[req.RandomID] = m
 		return f.sent(m, req.RandomID), nil
+	case *tg.MessagesSaveDraftRequest:
+		p, err := f.peer(req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		topic := 0
+		if r, ok := req.ReplyTo.(*tg.InputReplyToMessage); ok {
+			topic = r.TopMsgID
+		}
+		if req.Message == "" && req.Media == nil {
+			delete(f.drafts, draftKey(p, topic)) // Telegram clears a draft saved empty
+			return &tg.BoolTrue{}, nil
+		}
+		f.drafts[draftKey(p, topic)] = &tg.DraftMessage{Message: req.Message, Entities: req.Entities,
+			NoWebpage: req.NoWebpage, ReplyTo: req.ReplyTo, Date: 1_700_000_000}
+		return &tg.BoolTrue{}, nil
+	case *tg.MessagesGetPeerDialogsRequest:
+		res := &tg.MessagesPeerDialogs{Users: f.userClasses(), Chats: slices.Clone(f.chats), State: tg.UpdatesState{}}
+		for _, dp := range req.Peers {
+			in, ok := dp.(*tg.InputDialogPeer)
+			if !ok {
+				return nil, fmt.Errorf("teletest: dialog peer %T", dp)
+			}
+			p, err := f.peer(in.Peer)
+			if err != nil {
+				return nil, err
+			}
+			d := &tg.Dialog{Peer: p}
+			if dm, ok := f.drafts[draftKey(p, 0)]; ok {
+				d.Draft = dm
+			}
+			res.Dialogs = append(res.Dialogs, d)
+		}
+		return res, nil
+	case *tg.MessagesGetForumTopicsByIDRequest:
+		p, err := f.peer(req.Peer)
+		if err != nil {
+			return nil, err
+		}
+		res := &tg.MessagesForumTopics{Users: f.userClasses(), Chats: slices.Clone(f.chats)}
+		for _, id := range req.Topics {
+			t := &tg.ForumTopic{ID: id, Title: fmt.Sprintf("topic %d", id), Peer: p, FromID: &tg.PeerUser{UserID: f.self.ID}}
+			if dm, ok := f.drafts[draftKey(p, id)]; ok {
+				t.Draft = dm
+			}
+			res.Topics = append(res.Topics, t)
+		}
+		res.Count = len(res.Topics)
+		return res, nil
 	}
 	return nil, fmt.Errorf("teletest: no answer scripted for %T", in)
 }
+
+// SetDraft scripts the draft in a chat's input field, or in a forum
+// topic's when topicID is set.
+func (f *Telegram) SetDraft(p tg.PeerClass, topicID int, d *tg.DraftMessage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.drafts[draftKey(p, topicID)] = d
+}
+
+// Draft is the draft now in a chat's (or topic's) input field; nil for none.
+func (f *Telegram) Draft(p tg.PeerClass, topicID int) *tg.DraftMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.drafts[draftKey(p, topicID)]
+}
+
+func draftKey(p tg.PeerClass, topicID int) string { return fmt.Sprintf("%v/%d", p, topicID) }
 
 // peer turns a request's peer into the peer messages carry, checking it
 // is one the script knows.
@@ -309,20 +377,28 @@ func (f *Telegram) userClasses() []tg.UserClass {
 	return out
 }
 
-// dialogs lists every scripted chat and user other than self.
+// dialogs lists every scripted chat and user other than self, with the
+// drafts scripted for them.
 func (f *Telegram) dialogs() *tg.MessagesDialogs {
 	res := &tg.MessagesDialogs{Users: f.userClasses(), Chats: slices.Clone(f.chats)}
+	add := func(p tg.PeerClass) {
+		d := &tg.Dialog{Peer: p}
+		if dm, ok := f.drafts[draftKey(p, 0)]; ok {
+			d.Draft = dm
+		}
+		res.Dialogs = append(res.Dialogs, d)
+	}
 	for _, c := range f.chats {
 		switch c := c.(type) {
 		case *tg.Chat:
-			res.Dialogs = append(res.Dialogs, &tg.Dialog{Peer: &tg.PeerChat{ChatID: c.ID}})
+			add(&tg.PeerChat{ChatID: c.ID})
 		case *tg.Channel:
-			res.Dialogs = append(res.Dialogs, &tg.Dialog{Peer: &tg.PeerChannel{ChannelID: c.ID}})
+			add(&tg.PeerChannel{ChannelID: c.ID})
 		}
 	}
 	for _, u := range f.users {
 		if u.ID != f.self.ID {
-			res.Dialogs = append(res.Dialogs, &tg.Dialog{Peer: &tg.PeerUser{UserID: u.ID}})
+			add(&tg.PeerUser{UserID: u.ID})
 		}
 	}
 	return res

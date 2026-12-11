@@ -30,6 +30,9 @@ type Chat struct {
 	// tell "my Ali" from a stranger with the same name. Always present: a
 	// missing field read as "unknown", not as "not a contact".
 	IsContact bool `json:"is_contact"`
+	// Draft is the start of the unsent text in the chat's input field
+	// (list_chats only); save_draft reads and writes the whole of it.
+	Draft string `json:"draft,omitempty"`
 }
 
 // maxDialogScan bounds how many dialogs a title search walks through.
@@ -95,7 +98,7 @@ func (s *Service) Dialogs(ctx context.Context, limit int, query string) ([]Chat,
 			continue // folders
 		}
 		kind, id := peerKind(dlg.Peer)
-		c := Chat{ID: MarkedID(kind, id), Kind: kind, Unread: dlg.UnreadCount}
+		c := Chat{ID: MarkedID(kind, id), Kind: kind, Unread: dlg.UnreadCount, Draft: sanitize.Name(DraftPreview(dlg.Draft))}
 		if p, err := s.Peers.Get(ctx, kind, id); err == nil {
 			c.Title, c.Username = sanitize.Name(p.Title), sanitize.Name(p.Username)
 		}

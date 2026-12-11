@@ -58,13 +58,13 @@ func toolNames(t *testing.T, cs *mcp.ClientSession) map[string]*mcp.Tool {
 
 var (
 	readTools  = []string{"get_me", "list_chats", "resolve_username", "search_contacts", "list_messages", "get_message", "search_messages", "list_topics", "get_media_info", "view_photo"}
-	writeTools = []string{"send_message", "send_file", "forward_messages", "edit_message", "delete_messages", "mark_chat_read"}
+	writeTools = []string{"send_message", "send_file", "forward_messages", "edit_message", "delete_messages", "mark_chat_read", "save_draft"}
 )
 
 func TestToolList(t *testing.T) {
 	tools := toolNames(t, connect(t, Policy{MaxDelete: 20}))
-	if len(tools) != 17 {
-		t.Fatalf("got %d tools, want 17", len(tools))
+	if len(tools) != 18 {
+		t.Fatalf("got %d tools, want 18", len(tools))
 	}
 	if dl := tools["download_media"]; dl == nil || dl.Annotations.ReadOnlyHint || *dl.Annotations.DestructiveHint {
 		t.Error("download_media missing or mis-annotated")
@@ -80,7 +80,7 @@ func TestToolList(t *testing.T) {
 			t.Errorf("%s missing or marked read-only", n)
 			continue
 		}
-		destructive := n == "edit_message" || n == "delete_messages"
+		destructive := n == "edit_message" || n == "delete_messages" || n == "save_draft"
 		if *tl.Annotations.DestructiveHint != destructive {
 			t.Errorf("%s destructiveHint = %v", n, *tl.Annotations.DestructiveHint)
 		}
@@ -119,6 +119,10 @@ func TestValidationBeforeTelegram(t *testing.T) {
 		{"view_photo", map[string]any{"chat": "me", "message_id": 0}, "message_id is required"},
 		{"get_message", map[string]any{"chat": "me", "message_id": 0}, "message_id is required"},
 		{"mark_chat_read", map[string]any{"chat": "me", "max_id": -1}, "max_id"},
+		{"save_draft", map[string]any{"chat": "me", "text": " "}, "text is empty"},
+		{"save_draft", map[string]any{"chat": "me", "text": "hi", "mode": "merge"}, "mode must be"},
+		{"save_draft", map[string]any{"chat": "me", "text": "hi", "mode": "clear"}, "takes no text"},
+		{"save_draft", map[string]any{"chat": "me", "text": strings.Repeat("x", 4097), "mode": "append"}, "4096"},
 		{"send_message", map[string]any{"chat": "me", "text": "hi", "parse_mode": "rich"}, "parse_mode must be"},
 		// The limit counts the text after markup is removed.
 		{"send_message", map[string]any{"chat": "me", "parse_mode": "markdown", "text": "**" + strings.Repeat("x", 4097) + "**"}, "4096"},

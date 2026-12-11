@@ -157,7 +157,7 @@ claude mcp add telegram -- telegram-mcp serve
 | `get_message` | `mark_chat_read` |
 | `search_messages` | `download_media` (local disk only) |
 | `list_topics` | `set_feed_filter` (local consumer settings) |
-| `get_media_info` | |
+| `get_media_info` | `save_draft` (destructive: may replace a draft) |
 | `view_photo` | |
 | `get_new_messages` (with `watch_chat_ids` or `watch_all`) | |
 
@@ -176,7 +176,15 @@ tool to the next:
   `is_contact` (`true` only for users in the account's contacts), so a
   stranger with the same name is not mistaken for one.
 - **Replies and topics**: `reply_to` and `topic_id` work the same in
-  `send_message` and `send_file`; `list_topics` gives topic ids.
+  `send_message`, `send_file` and `save_draft`; `list_topics` gives topic ids.
+- **Drafts**: `save_draft` puts text into a chat's input field instead of
+  sending it; the user sends, changes or discards it from any device.
+  `mode` decides what happens to a draft already there: `if_empty`
+  (default) refuses and shows it, `replace` overwrites, `append` adds a new
+  line after it (keeping its formatting and reply), `clear` empties the
+  field. Every answer has `previous_draft`; saving what is already there is
+  `unchanged: true`, so a retry is safe. `list_chats` shows each chat's
+  `draft`.
 - **`parse_mode`**: `plain` (default), `markdown` (CommonMark: `**bold**`,
   `*italic*`, `` `code` ``, `[text](url)`, `> quote`, `||spoiler||`) or `html`.
   Markup is parsed locally, so broken markup fails before anything is sent,
@@ -524,6 +532,13 @@ max_upload_mb = 50                       # per send_file file
   `read_only`, the idempotency key and the audit log apply as for a file
   from disk. There is deliberately no per-call extra root: the caller could
   widen its own sandbox with it.
+- `save_draft` never sends. By default it does not touch a draft that is
+  already there (it may be the user's own typing), and it never replaces or
+  appends to a draft with an attachment. Reading and saving are two calls,
+  so text the user types in between can still be overwritten, and a
+  Telegram app with the chat open may put its own input text back over the
+  saved draft. It is hidden in `read_only`, follows the allowlist, and is
+  audited (chat and reply id, never the text).
 - `view_photo` shows the model a copy scaled to at most 1280 px (5 MB cap).
 - On macOS, `~/Downloads` (the default root), `~/Documents` and `~/Desktop`
   need Files and Folders permission for the app that runs `telegram-mcp`.
